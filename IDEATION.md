@@ -1,305 +1,433 @@
 # CTL Ideation: From Original Idea to Modern Implementation
 
-## Scout Mindset: What's Actually True Here
-
-Before ideating, let's be honest about what the existing materials show.
-
-### The original thesis — what it actually proved
-
-The thesis demonstrated one non-trivial thing: **a Bayesian transfer learning signal exists for simple kernel structures (Linear, RBF) in small, noisy time series, and the PCFG prior can capture it**. The RBF+Periodic failure isn't just a computational problem — it reveals a deeper issue with the MH chain's ability to explore depth-2 trees when the landscape is rough and each evaluation is expensive. That's a real finding, not just a limitation.
-
-The key genuine contribution: the grammar construction (CTL03C's leave-one-out approach) and the MH acceptance ratio formulation are both mathematically sound. The idea is right.
-
-### The reimplementation (covariance_tree_learner.py) — honest critique
-
-This is substantially broken. It's not an implementation of CTL; it's a sketch that uses the right words.
-
-**Specific problems:**
-1. **The MH sampler doesn't use data likelihood**. `_metropolis_hastings_sample` computes acceptance ratios from prior probability only. The whole point is `posterior ∝ prior × likelihood`. The reimplementation separates these — it runs MH on the prior, then evaluates winners on data. That's not MH with a learned prior; it's just rejection sampling followed by scoring.
-
-2. **The grammar parsing is wrong**. `parse_sklearn_kernel` builds a tree but the counting (`'Start' → kernel_type`) doesn't match the original grammar. The original encodes transitions based on the rightmost base kernel (X_B notation) to ensure unambiguity. The reimplementation counts structural positions that don't correspond to actual production rules.
-
-3. **The step-back/step-forward procedure is absent**. The proposal distribution is just "pick from corpus 70% of time, random base kernel 30%". This has nothing to do with the actual CTL proposal mechanism, which is carefully constructed so the MH ratio is tractable.
-
-4. **No cross-validation**. Using MLL for model selection causes overfitting. The original uses CV loss for good reason — it's the only tractable approximation to the true marginal likelihood that penalises complexity.
-
-The reimplementation would not reproduce the thesis results. It's a demo that looks like the algorithm but isn't.
+> Working design document. Nothing here is built yet — this is the plan and the
+> argument for it. Two asks drive the structure: (1) get the most out of the
+> original idea by implementing it *the way it should have been*, then (2) go
+> further. A scout-mindset rule applies throughout: state what is actually true,
+> not what flatters the idea.
 
 ---
 
-## Tier 1: Getting the Most From the Original Idea
+## 0. What rereading the primary source changed
 
-The question: if we simply reimplement CTL correctly with modern tools, how much do we gain?
+I reread the thesis text directly (not the secondary review). Four things in the
+author's own words reshape the plan:
 
-### What "correctly" means
+1. **The proposal is always uninformed.** Algorithm 1 proposes via the `c=∞`
+   (uniform) step-back/step-forward policy; the *informed* prior enters only in
+   the acceptance ratio. So "informed vs uninformed" is a difference of *target
+   distribution*, not of *proposal*. This matters for any redesign of the
+   sampler.
 
-The algorithm as specified in the thesis is:
+2. **CTL is explicitly a weak-likelihood method.** The thesis states it beats
+   the baseline when "samples [are] noisy and sparse enough that maximum
+   likelihood estimation tends to make mistakes... and the value of log(prior)
+   starts to approach that of the log(likelihood)." So CTL is *designed* to help
+   when the data cannot identify the structure on its own. This reframes the
+   RBF+Periodic failure (see §2).
 
-```
-For each MH step:
-  1. s_back = step_back(s_current)           # ascend tree uniformly at random
-  2. s' = step_forward(grammar, s_back)       # descend using PCFG or uniform policy
-  3. Fit GP to s' using k-fold CV             # THE BOTTLENECK
-  4. compute log_posterior(s') = log_prior(s', grammar) - CV_loss(s')
-  5. A = log_posterior(s') - log_posterior(s)
-         + log_Q(s | s') - log_Q(s' | s)      # proposal correction
-  6. Accept s' with prob min(1, exp(A))
-```
+3. **The author's own proposed fix is an EM-like bootstrap.** Run parallel MH
+   sweeps, take counts from the modal models of the other n−1 series, re-run, and
+   iterate to convergence — accumulating counts from successful complex models
+   until the grammar can support them. They simply lacked the compute.
 
-Everything above step 3 is fast. Step 3 is O(N³) per CV fold per restart. In 2019, N=50-300, 3-fold CV, 0 restarts: each step took ~10-30 seconds. At 11k steps, that's 30-90 hours of compute — and it was clearly not actually running that long, so the 0-restart approximation was load-bearing.
+4. **The thesis already points at the best modern angles**: model averaging
+   instead of MAP; a Dirichlet-process prior that can *learn new grammar rules*;
+   and — most interesting — using a low final prior as an **out-of-distribution
+   / "do not trust this model" signal** (citing Amodei et al. on AI safety).
 
-### The GPyTorch fix
-
-With GPyTorch on GPU:
-- N=300, 5-fold CV, 5 restarts: ~0.2 seconds per step
-- N=1000, 5-fold CV, 5 restarts: ~1 second per step
-- 50k steps for N=300: ~2.8 hours
-
-This is the **single most important change**. It makes the algorithm that was described in the thesis actually runnable as described.
-
-### The architecture that should exist
-
-```
-ctl/
-├── kernels/
-│   ├── base.py          # KernelNode class, kernel string repr
-│   ├── grammar.py       # PCFG: counts, normalise, log_prior
-│   ├── transitions.py   # generate_transitions() — the fragile bit, rewrite properly
-│   └── builder.py       # kernel_list → GPyTorch kernel object
-├── search/
-│   ├── greedy.py        # CTL02 replacement — proper greedy search
-│   ├── mh.py            # CTL04 replacement — MH with correct proposal
-│   └── cache.py         # persistent cache: kernel_str → CV_loss
-├── fitting/
-│   ├── gpytorch_model.py  # compositional GP in GPyTorch
-│   └── cv.py              # k-fold CV loss, LOO approx
-├── analysis/
-│   ├── convergence.py   # R-hat, ESS, trace plots
-│   └── recovery.py      # structure recovery statistics
-└── pipeline.py          # end-to-end: learn grammar → MH search
-```
-
-### Critical fixes from the original
-
-**1. Grammar transition counting — rewrite from scratch**
-
-The original `update_at_end` / `generate_transitions` uses substring matching on kernel strings (e.g. scanning for `"RBF + PERIODIC"` as a substring). This is fragile and wrong for complex kernels — it double-counts substring matches.
-
-A tree-based approach: represent each kernel as an expression tree, then walk the tree to emit production rules. This is 30 lines of clean recursive code.
-
-**2. The PCFG ambiguity problem — the thesis solution was right**
-
-The original restricts to "unary trees" (sum of products form only) to make the grammar unambiguous. This is mathematically correct but reduces expressiveness. The fix is to label each non-terminal with the rightmost base kernel it contains (the X_B labeling from the thesis), which makes the grammar unambiguous without restricting structure.
-
-**3. Pseudocount selection**
-
-The c parameter (added to every grammar count to prevent zero probabilities) dominates performance:
-- c too small → grammar too peaked, rejects anything not in corpus
-- c too large → grammar is flat, no transfer
-
-The correct approach: set c via empirical Bayes — find the c that maximises hold-out structure recovery on the corpus itself. This is fast (just grid search over a log-scale range, no GP fitting needed).
-
-**4. Convergence diagnostics**
-
-The thesis shows time-averaged acceptance rates but nothing else. For the reimplemented version, add:
-- Gelman-Rubin R-hat across multiple parallel chains
-- Effective sample size (ESS) — how many independent samples you're actually getting
-- Trace plots of log-posterior over time
-- Mode stability: how quickly does the empirical mode of the chain stabilise
-
-Without these, you can't tell if your 11k steps are enough or if you need 100k.
-
-**5. The RBF+Periodic failure — is it fixable with better compute?**
-
-The hypothesis is: the depth-2 problem failed because (a) 0 restarts meant poor CV loss estimates, and (b) the MH chain had too slow mixing across depth levels. With GPyTorch and 5-10 restarts, hypothesis (a) is fixed. For (b), a simple improvement is **simulated tempering**: run chains at different temperatures and swap states between them. This is standard for multi-modal posteriors and should help with the depth-2 case.
-
-### Expected gain from Tier 1 alone
-
-If the hypothesis is right (computational constraints caused the RBF+Periodic failure), then with:
-- GPyTorch on GPU
-- 5-fold CV, 5 restarts
-- 50k MH steps
-- Proper pseudocount selection
-
-...the original thesis's experiments should now show non-zero recovery on RBF+Periodic. That's the test. If it still fails at depth 2, the problem is algorithmic (not computational), which is more interesting.
+The throughline: the *idea* is sound and the author already knew the right next
+steps. What was missing was compute and a few analytic tricks that existed in
+2019 but weren't exploited. That is exactly what we can supply now.
 
 ---
 
-## Tier 2: Algorithmic Improvements to the Core Method
+## 1. Scout audit: what's actually true
 
-Assuming Tier 1 gives us a working baseline, what are the best algorithmic improvements?
+### The thesis — what it genuinely proved
+A real, if narrow, result: **a transfer signal exists**. For uniform, sparse,
+noisy corpora (Linear; simple RBF) the PCFG prior measurably improves structure
+recovery over an uninformed Markov chain, and the parameter-independent transfer
+mechanism (counts of grammar productions, not parameter values) works as
+designed. The grammar construction (leave-one-out counts) and the MH acceptance
+ratio are mathematically correct. This is a legitimate proof-of-concept.
 
-### 2a. Better MCMC: Sequential Monte Carlo over structure space
+What it did **not** show, by its own admission: improvement over *competing*
+transfer methods (R-ABCD, LKM were never run); recovery of depth-2 compositional
+structure (RBF+Periodic was 0%); or statistically significant predictive gains
+(deltas were within one standard deviation).
 
-MH has one chain that does a random walk. A much better approach for discrete-structured spaces is **Sequential Monte Carlo (SMC)**:
+### The prior reimplementation (`uploads/reimplementation/`) — substantially broken
+It uses the right vocabulary but is not CTL:
 
-- Maintain a population of kernel structures (particles), each with a weight
-- At each step: resample particles by weight, mutate each particle (like MH proposal), reweight by likelihood ratio
-- Particles that fit the data well survive; others die off
-- Natural parallelism: each particle is independent
+1. **No likelihood in the sampler.** `_metropolis_hastings_sample` accepts/rejects
+   on prior probability alone, then scores survivors on data afterward. That is
+   rejection-sampling-then-ranking, not posterior sampling. The defining equation
+   `posterior ∝ prior × likelihood` is never realised inside the chain.
+2. **Wrong grammar counting.** It counts `Start → kernel_type` by tree position;
+   the original's unambiguity trick (label each non-terminal by its rightmost base
+   kernel) is absent, so the production rules don't correspond to the thesis's.
+3. **No step-back/step-forward proposal**, so the MH ratio it computes is not the
+   one the method requires.
+4. **MLL, not CV.** Scoring by training marginal likelihood reintroduces exactly
+   the overfitting the thesis used cross-validation to avoid.
 
-This has several advantages over MH:
-1. Doesn't get stuck in local modes (population maintains diversity)
-2. Naturally provides uncertainty estimates (the particle cloud IS the posterior)
-3. The PCFG prior weights can be incorporated as the initial particle distribution
-4. Can detect multi-modal posteriors (multiple kernel structures that fit equally well)
-
-For tree-structured spaces, there's a natural SMC variant where particles are partial trees that grow over time (Sequential Tree-Building). This would be the most technically novel improvement.
-
-### 2b. Better GP: Sparse inducing points + GPU
-
-For N > 1000, exact GP is O(N³). Use sparse GPs (Stochastic Variational GP in GPyTorch):
-- Select M << N inducing points (e.g., M=100)
-- Approximate posterior: O(NM²) per fit
-- Enables scaling to N=10,000+ without approximation error blowing up
-
-This matters for real datasets (airline data has N=144, Mauna Loa has N=500+, real applications might have N=50,000).
-
-### 2c. Amortised CV loss
-
-The bottleneck is: each MH step requires fitting a GP from scratch with k-fold CV. This is wasteful — many kernel structures are similar.
-
-**Key insight**: Train a neural network to predict the CV loss of a kernel on a time series, given:
-- A feature vector of the time series (FFT coefficients, lag-autocorrelations, trend estimates)
-- An encoding of the kernel structure (can be a fixed vector: one-hot over grammar rules)
-
-This is a **surrogate model** for the GP CV loss. It won't be perfect, but it can quickly rank candidates. Use it as:
-1. Run surrogate for all candidates (fast, O(1) per candidate)
-2. Run actual GP only on the top-K (K=5) candidates
-3. Accept/reject based on real CV loss
-
-This gives approximately K-fold speedup in the MH loop. Training the surrogate requires a dataset of (time-series-features, kernel-structure, CV-loss) triples, which can be collected as a byproduct of running the search.
-
-### 2d. Richer grammar: Beyond RBF + PERIODIC + LIN
-
-The thesis uses three base kernels. The grammar could be extended with:
-
-- **Rational Quadratic (RQ)**: already in the original codebase but not used in the main grammar
-- **Matérn family**: Matérn-1/2 (rough), Matérn-3/2 (medium), Matérn-5/2 (smooth) — captures different smoothness levels RBF can't express
-- **Change point (CP)**: a kernel that is a weighted sum of two kernels, where the weights smoothly switch at a learned changepoint. Captures regime changes. Hard to implement but important for real-world time series.
-- **Deep kernel learning (DKL)**: wraps a GP kernel around a neural network feature extractor. Allows kernels to be non-stationary in a learnable way.
-
-Adding CP is the most impactful: many real time series have structural breaks (financial crises, policy changes, technology shifts) that no stationary kernel can capture.
+It would not reproduce the thesis. Treat it as a vocabulary sketch, not a baseline.
 
 ---
 
-## Tier 3: The LLM Integration — Done Right
+## 2. The reframe that dissolves most of the problem
 
-The naive version of this (from the uploaded chat) is: replace the PCFG with an LLM that suggests kernel structures. Let me think about what's actually useful here.
+My previous draft framed the central question as "compute vs. mixing." That was
+muddy. The sharp decomposition has **three** competing explanations for the
+RBF+Periodic failure, and two cheap experiments separate all three.
 
-### What LLMs are genuinely good at here
+**The three hypotheses**
+- **H1 — Optimisation quality.** With 0 random restarts, the GP fit for a
+  complex kernel lands in bad local optima, so its CV score looks worse than a
+  simpler kernel's. The data *could* identify the structure, but the fitter
+  never gave it a fair score. (Fixable: restarts + a good optimiser.)
+- **H2 — Search/mixing.** The MH chain mixes too slowly across tree depth to
+  reach and dwell on depth-2 structures in 11k steps. (Fixable: better inference.)
+- **H3 — Identifiability.** Even with a perfect fit, a single series of that
+  length and noise does not contain enough information to distinguish RBF+Periodic
+  from its neighbours on held-out likelihood. (Not fixable by search at all — and
+  if true, it *validates* the thesis's framing: the prior is then the only thing
+  that can break the tie.)
 
-LLMs have read essentially all GP literature and time series modelling papers. They "know" that:
-- Airline passenger data = trend × seasonal
-- CO₂ data = trend + seasonal + smooth residual
-- Financial returns = heavy tails, no trend, regime changes
-- Temperature data = 24-hour + annual periodicity + smooth residual
+**Two experiments that separate them — and neither needs the CTL machinery:**
 
-This is knowledge that a PCFG built from a corpus of 11 time series absolutely cannot have.
+- **Experiment A — Exhaustive enumeration replaces search.** The space of
+  unambiguous kernels up to the thesis's depth limit (≈4–5 leaves, 3 base
+  kernels) is *small* — hundreds of structures, low thousands at depth 5. With a
+  batched GPyTorch fitter on a GPU we can simply **fit every structure once** and
+  compute the **exact** posterior `p(s | y) ∝ p(s | G,C)·p(y | s)`. No Markov
+  chain, no acceptance ratio, no convergence diagnostics, no mixing. MCMC was a
+  2019 necessity for the enumeration horizon they faced; it is not one now.
+  **This eliminates H2 by construction** for the depths that matter, and makes
+  results exactly reproducible.
 
-### Architecture: LLM as warm start, not replacement
+- **Experiment B — The identifiability probe.** Take the ground-truth
+  RBF+Periodic kernel, draw many series, and fit *all* candidate structures with
+  *full* optimisation (e.g. 20 restarts, exact GP, closed-form LOO predictive
+  density — see §3). Ask: does the true structure win on held-out predictive
+  likelihood, per series, at what rate? This isolates **H3** directly, with zero
+  prior/transfer machinery involved.
 
-The correct integration is **not** to replace the Bayesian framework with an LLM. The Bayesian framework (prior × likelihood → posterior) is what gives you calibrated uncertainty and correct structure recovery. The LLM should enhance it, not replace it.
+**The logic table:**
+- B says "identifiable with good fitting" **and** the original failed → it was
+  **H1**. Tier 1 fixes it; CTL should now recover depth-2 structure.
+- B says "not identifiable even with good fitting" → **H3** holds. Then structure
+  recovery from a single series is the wrong success metric, and the research
+  question becomes *how strong a prior can we build* — i.e. §2's extraction
+  problem becomes the whole game, exactly as the thesis's weak-likelihood framing
+  predicts.
 
-**Approach: LLM-guided initialisation**
-
-```
-1. Extract time series features: FFT (dominant frequencies), trend estimate,
-   autocorrelation function, variance, skewness, seasonality tests
-
-2. Ask LLM (via structured prompt):
-   "Given these features: {features}, and domain: {domain}, 
-    rank the following kernel structures by how likely they are to work:
-    {list_of_candidates}"
-   
-3. Use LLM ranking to initialise the PCFG prior weights
-   (instead of learning them from a corpus of fitted models)
-   
-4. Run MH with this initialised prior
-   (LLM sets the starting distribution; data corrects it)
-```
-
-This is useful when you have **no corpus** (zero-shot setting). The LLM's domain knowledge replaces the need for a training library of fitted models.
-
-**Approach: LLM as proposal distribution**
-
-Instead of the step-back/step-forward PCFG-based proposal, use the LLM to propose the next kernel structure:
-
-```
-Prompt: "Current kernel: {s}. CV loss: {loss}. 
-         Search history: {history}. 
-         Suggest the single most promising kernel to try next."
-Response: kernel structure string
-```
-
-This replaces the random walk with guided exploration. The LLM can reason about WHY to try `RBF × LIN` after seeing `RBF` underfit and `LIN` underfit, which the PCFG cannot.
-
-The MH acceptance ratio still applies — the LLM is just the proposal distribution Q(s' | s). The ratio Q(s | s') / Q(s' | s) needs to be computable, so you'd need the LLM to output a probability over structures, not just a single suggestion.
-
-**Practical approach**: Use LLM to generate top-K candidates, then run parallel MH starting from each one. No proposal ratio required (this is more like simulated annealing with LLM restarts).
-
-### What an LLM-CTL paper would actually show
-
-The comparison would be:
-- CTL (original): PCFG from corpus, MH with corpus prior
-- CTL-LLM (zero-shot): LLM initialised prior, MH
-- CTL-LLM (few-shot): LLM prior + corpus fine-tuning, MH
-
-The claim: CTL-LLM (zero-shot) beats original CTL when the corpus is small or the domain is new. CTL-LLM (few-shot) beats both in the standard setting.
-
-This is publishable because it's the first integration of LLM domain knowledge with GP kernel structure search in a principled Bayesian framework.
+This is the first thing to build, and it is cheap. It tells you which kind of
+project you are actually in before you invest in anything fancy.
 
 ---
 
-## Tier 4: What Replaces This Entirely
+## 3. Tier 1 — the original idea, done right
 
-For completeness: what would you use instead of GP + kernel search if you just wanted to model time series well?
+This is the faithful, high-effort reimplementation: *the same algorithm, with the
+analytic tools and compute that should have been used.* Four changes do almost
+all the work.
 
-- **Foundation models for time series**: TimeGPT, Chronos, Moirai — these are transformers trained on millions of time series. They give good predictions with zero fitting. No interpretability, no uncertainty calibration, but fast and often accurate.
-- **Neural processes (ANP, TNP)**: amortise the GP inference, give uncertainty estimates, can be conditioned on context. Don't give you a kernel structure.
-- **Normalising flows over GP hyperparameters**: learn a prior over (kernel structure, parameters) jointly, use variational inference. More expressive than a PCFG but less interpretable.
+### 3.1 Exact posterior by enumeration (replaces CTL04's MH for depths ≤ 5)
+Enumerate the unambiguous structure space to a depth limit, fit each once, score
+each, normalise. You get the true posterior over structures, not samples from it.
+MH/SMC is kept only as the *fallback beyond the enumeration horizon* (depth 6+),
+where it is genuinely needed (§4.1).
 
-**The CTL niche that isn't replaced**: interpretability. When you need to tell someone "this time series has a linear trend times a periodic component with period 24 hours", no foundation model gives you that. CTL does. This is valuable in regulated domains (healthcare, finance, climate science) where you need to explain your model.
+### 3.2 Closed-form leave-one-out as the score (the under-exploited win)
+The thesis approximated the parameter-marginalised marginal likelihood with
+3-fold CV × 1 permutation, scaled by a heuristic `p/N`. But for a Gaussian
+process, the **leave-one-out predictive density is analytic**: given one
+factorisation of the kernel matrix you get every LOO fold essentially for free
+(Rasmussen & Williams §5.4.2). So the `p=1` term of Fong's CV sum — the most
+informative one — costs one fit, not N. This replaces the crude 3-fold proxy with
+a far better estimate at near-zero extra cost. Where a parameter-marginalised
+*evidence* is wanted, add a **Laplace approximation** around the MAP
+hyperparameters: cheap, principled, and a direct answer to the review's
+"computational compromises invalidate the theory" critique.
+
+### 3.3 Model averaging, not MAP (the easy predictive win)
+The thesis predicted from the single MAP structure and got predictive gains
+within one standard deviation. With the exact posterior from §3.1 in hand,
+predict with the **posterior-weighted mixture** of the top structures. Averaging
+over structure uncertainty is strictly better-calibrated and is the most likely
+route to turning "non-significant" deltas into real ones. The thesis lists this
+as future work; enumeration makes it trivial.
+
+### 3.4 Stop hand-tuning the pseudocount `c`
+`c` (Eq. 2.1) swings recovery from 0% to 100% and there is no principled way to
+pick it. Two fixes, in increasing order of rigour:
+- **Empirical Bayes:** choose `c` by maximising leave-one-out structure recovery
+  *on the corpus itself* — a 1-D search over a log grid, no GP fitting in the
+  loop. Removes the free knob.
+- **Full hierarchical Bayes** (better, see §5.1): put a Dirichlet prior on the
+  production probabilities and *marginalise `c` away* entirely. This is the
+  thesis's own "Dirichlet process" suggestion in its tractable form.
+
+### 3.5 Diagnostics, only where still needed
+Enumeration needs none. The fallback sampler (§4.1) gets the diagnostics the
+thesis lacked: R-hat across parallel chains, effective sample size, log-posterior
+trace, and mode-stability over time — so "is 11k steps enough?" becomes a
+question you can answer instead of hope about.
+
+### 3.6 The GP engine
+GPyTorch, batched, GPU. The single change that makes everything above runnable:
+N=300 with 5 restarts drops from tens of seconds per fit to a fraction of a
+second, so enumerating hundreds of structures is minutes, not days. For N>1000,
+use sparse variational GPs (§5.4).
+
+**Tier-1 thesis test:** with §3.1–§3.4 in place, rerun the thesis's exact
+experiments. If RBF+Periodic recovery goes from 0% to non-zero, H1 was the
+culprit and the original method was simply starved of compute and analytic care.
+That is the headline result of a faithful redo.
 
 ---
 
-## Priority Order for Implementation
+## 4. The "run it and read it" architecture
 
-Given the above, here's what to build in order:
+The user's operational ask, and an under-weighted point: the original is a horror
+of **manual pickle-shuffling** between `Trees/ → Grammars/ → Summary/`, module-
+level globals mutated across imports, and logging via `sys.stdout` reassignment.
+Nothing runs end-to-end; every stage is a person moving files by hand.
 
-**Phase 1 (get the original working correctly):**
-1. Rewrite grammar module: tree-based representation, unambiguous production rules
-2. Replace GPy with GPyTorch compositional GP
-3. Implement proper k-fold CV (5-fold, 5 restarts)
-4. Fix the MH acceptance ratio (verify against thesis equations)
-5. Add convergence diagnostics
-6. Run the original experiments and see if depth-2 structures now work
+The redesign is a **single in-memory pipeline that runs to a readable report**:
 
-**Phase 2 (algorithmic improvements):**
-7. Empirical Bayes pseudocount selection
-8. Simulated tempering for multi-modal posteriors
-9. Change point kernel addition
-10. SMC variant as alternative to MH
+- **Pure stages, objects not files.** `fit_corpus → extract_prior → score_space →
+  average/predict` pass dataclasses and arrays in memory. Persistence (pickle/
+  parquet) becomes an *optional cache keyed by `(kernel_string, data_hash)`* — a
+  speed optimisation, never the control flow. Delete the cache and it still runs.
+- **One entrypoint, deterministic.** `python -m ctl.run --config experiment.yaml`
+  (or a one-line function call) with a single seed threaded through. Same input,
+  same output.
+- **A `Result` object that reports itself.** `result.report()` emits both a
+  human-readable markdown summary (learned grammar, posterior over structures,
+  recovery stats, identifiability/convergence diagnostics, optional plots) **and**
+  a machine-readable JSON. No folder choreography, no log hijacking.
+- **Designed for run-and-read iteration.** Because a run prints a structured
+  report to stdout, *an agent or the user can run it and immediately read the
+  outcome to decide the next change* — the loop the original made impossible.
+  This is also what makes parameter sweeps (vary `c`, N, noise, depth) and tests
+  cheap to write.
 
-**Phase 3 (LLM integration):**
-11. Time series feature extraction (FFT, ACF, trend tests)
-12. Structured prompting for kernel suggestion
-13. LLM-warm-start experiment: does it reduce burn-in?
-14. Zero-shot comparison: LLM prior vs. uniform prior vs. learned PCFG prior
-
-**Phase 4 (scaling):**
-15. Sparse GP (SVGP) for N > 1000
-16. Surrogate model for CV loss
-17. Real benchmark experiments: UCR archive, electricity, climate
+This is not cosmetic. It is what converts the project from "a pile of scripts only
+its author can operate" into "an experiment you can turn a crank on."
 
 ---
 
-## The Falsifiable Hypothesis
+## 5. Tier 2 — better ways to *extract* the transferable structure
 
-The central question, stated sharply: **Did the thesis fail on RBF+Periodic because of compute (fixable) or because the MH chain has poor mixing on depth-2 trees (structural problem)?**
+"Is there a better way of extracting it?" is the richest question, because the
+PCFG is the one component most clearly dated. Here is the honest design space,
+roughly in increasing ambition. The recurring tension: **interpretability and
+data-efficiency vs. expressiveness.**
 
-If fixable: Phase 1 above resolves it. Paper: "CTL revisited with modern compute — negative results become positive."
+| Approach | Captures correlations between productions? | Needs a corpus? | Calibrated prob? | Interpretable | Data-hungry |
+|---|---|---|---|---|---|
+| PCFG counts (original) | No (context-free) | Yes | Yes | High | No |
+| Hierarchical-Bayes / DP grammar (§5.1) | Partly (pooling) | Yes | Yes (marginalised) | High | No |
+| Retrieval-conditioned prior (§5.2) | Via similarity | Yes | Yes (soft-count) | High | No |
+| Spectral-density prior (§5.3) | N/A (continuous) | Yes | Yes | Medium | No |
+| Neural grammar over trees (§5.5) | Yes | Yes (more) | Yes | Low | Yes |
+| LLM prior (§6) | Yes (implicitly) | Optional | Needs elicitation | High (rationale) | No |
 
-If structural: The problem is that the step-back/step-forward proposal has low acceptance rates for deep trees. SMC (Tier 2a) is the right fix. Paper: "SMC over kernel structure space with learned PCFG prior."
+### 5.1 Hierarchical Bayes instead of a pseudocount
+The PCFG's only real flaw beyond context-freeness is the ad-hoc `c`. Put a
+Dirichlet prior over each non-terminal's production probabilities and infer the
+posterior over the grammar; `c` becomes the Dirichlet concentration, which you
+*marginalise* rather than guess. This is the thesis's own "Dirichlet process
+prior that could learn new rules," in its practical (finite-grammar) form, and it
+gives proper uncertainty over the grammar itself. Cheap, principled, and it
+deletes the most-criticised knob.
 
-Phase 1 is the experiment that distinguishes these two cases. Build it first.
+### 5.2 Retrieval-conditioned prior (simple, under-rated)
+The PCFG pools *all* corpus series with equal weight. But a new series is more
+like some corpus members than others. Embed each series (hand features, or a
+learned/LLM encoder), and at inference build the prior from the **k nearest**
+corpus series, weighted by similarity. This is a non-parametric, "soft" PCFG that
+respects relevance — the natural fix to the thesis's implicit assumption that the
+whole corpus is one homogeneous domain. Almost free, and it directly addresses
+the "what if the corpus is heterogeneous?" failure mode.
+
+### 5.3 Spectral-density extraction (the deepest reframe)
+"Periodicity without a specific period" is *the* thesis insight. There is a
+continuous object that expresses it exactly: the **spectral density**. By
+Bochner's theorem every stationary kernel is the Fourier transform of a spectral
+density — RBF is a Gaussian bump at zero frequency; a periodic component is a
+narrow peak at some frequency. A **Spectral Mixture kernel** (Wilson & Adams)
+parameterises that density as a mixture of Gaussians with weights, means
+(frequencies), and widths.
+
+So "abstract structure, parameter-free" becomes: **learn a prior over the number
+and *shapes* of spectral components, but leave the *frequencies* free.** "This
+domain has one narrow peak (some periodicity, any period) plus a broad
+low-frequency blob (some smooth trend)" is precisely "periodic + RBF, parameters
+unspecified" — expressed continuously and **differentiably**. The payoff: the
+entire discrete search/MCMC problem the thesis fought with can *dissolve* into
+gradient-based hierarchical inference over spectral-component hyperpriors.
+Trade-off: you lose the clean "RBF + PERIODIC" string, but you can recover it by
+post-hoc labelling components (peak-near-zero → smooth; narrow-peak-away → periodic;
+heavy-tail → rough/Matérn). Strongest candidate for "a fundamentally better
+extraction."
+
+### 5.4 Scaling the likelihood (so the prior isn't doing all the work)
+For real datasets (N≫1000), exact GP is O(N³). Sparse variational GPs (SVGP in
+GPyTorch) with M≪N inducing points give O(NM²) and let the *likelihood* stay
+strong at scale — which, per §2, is exactly when CTL stops needing to lean on the
+prior. Also worth it: a **cheap spectral pre-filter** — rank candidate structures
+by how their spectral density matches the data periodogram (O(N log N), no matrix
+inverse), then spend GP fits only on the top few. A fast first pass that pairs
+naturally with §5.3.
+
+### 5.5 Neural grammar over trees (only if data justifies it)
+A small RNN-grammar / transformer over linearised kernel strings can model the
+production *correlations* a context-free PCFG cannot ("Periodic on top makes
+Linear-below more likely"). But it needs far more than tens of corpus series to
+train without overfitting. Park it until a corpus is large — or until the LLM
+(§6) makes it moot, since a pretrained LLM already models those correlations.
+
+---
+
+## 6. Tier 3 — the LLM, done right (and the fine-tuning question answered)
+
+The romantic version ("replace the PCFG with an LLM; fine-tune a small one") is
+half right. The PCFG built from ~11 series cannot possibly know that airline data
+is seasonal or that financial returns have regime changes. A pretrained LLM does.
+That world-knowledge is the prize. But *how* you use it matters enormously, and
+the obvious move is the wrong one.
+
+### 6.1 Should you download and fine-tune a small LLM inside the pipeline?
+**Mostly no — and the reasoning is precise:**
+
+- The LLM's entire value here is its **pretrained prior over real-world time
+  series**. Supervised fine-tuning on `(features → best structure)` pairs means
+  training it to imitate the GP fitter on (mostly synthetic) data. That
+  **overwrites the world knowledge** with synthetic-GP patterns — destroying the
+  one thing the LLM uniquely brings.
+- Effective SFT needs thousands of labelled examples. The corpus has tens. You'd
+  manufacture labels with the GP fitter — at which point a billion-parameter model
+  is an absurdly expensive approximation of "the GP fitter plus a 3-layer MLP." If
+  you want a *fast learned prior*, train that MLP (≈ §5.5/neural-process), not an
+  LLM.
+
+**When fine-tuning is actually justified (the narrow yes):**
+- **A tiny format/calibration LoRA.** A few hundred high-quality `(features →
+  short rationale → valid grammar string + probability)` traces, to teach the
+  *output contract* (emit parseable kernels; emit *calibrated* probabilities, not
+  overconfident ones) — **not** to teach the mapping. Preserves base knowledge;
+  fixes malformed/overconfident outputs. Minutes on one GPU with PEFT.
+- **RL with the GP as reward (a research project, not a quick win).** Reward the
+  LLM by the held-out predictive likelihood of the structure it proposes
+  (GRPO/DPO-style). This teaches it to *propose structures that actually fit*
+  while keeping its reasoning — the "learn to search" idea done properly. Watch
+  for reward-hacking toward overfit structures; needs the §3 likelihood to be
+  trustworthy first.
+
+**Crisp recommendation:** start with **in-context, no training**; add a small
+**purpose-built neural prior** if you want something fast and local; fine-tune the
+LLM only as a **format/calibration LoRA**, or as **RL-with-GP-reward** if the
+deliverable is a paper on learned structure search. Downloading a small model and
+SFT-ing it on synthetic structure labels is the tempting-but-wrong default.
+
+### 6.2 The three ways to use the LLM, best-first
+- **In-context (no training).** Put the corpus as `(series feature-summary → best
+  structure)` pairs *in the prompt* and ask for a ranked structure list with
+  probabilities and rationales for the new series. Modern long contexts swallow a
+  corpus of dozens easily. Zero training; uses corpus *and* world knowledge at
+  once; handles heterogeneity for free. Highest value-per-effort.
+- **Zero-shot (no corpus).** Features + domain string → ranked structures. This is
+  the genuinely *new* capability: a useful prior when there is **no** library of
+  fitted models, which is the common real-world case the thesis couldn't address.
+- **As proposal/initialisation inside the Bayesian loop.** Use the LLM's ranked
+  list to *initialise* the prior, or to propose candidates for §3.1's scoring.
+  The LLM picks where to look; the data decides.
+
+### 6.3 The synthesis (this is the actual thesis-grade idea)
+Keep the Bayesian skeleton; swap the prior's *source*:
+
+> **LLM world-knowledge prior  ×  rigorous data likelihood (§3)  →  exact posterior
+> over interpretable kernel structures, with calibrated uncertainty.**
+
+The LLM proposes *what is plausible a priori for this kind of series*; the GP
+likelihood enforces *what the data actually support*; enumeration + model
+averaging produce a calibrated answer with a human-readable structure **and** a
+natural-language rationale. This is strictly more than either piece alone:
+foundation forecasters (§7) give neither structure nor calibrated uncertainty; a
+raw LLM gives a guess with no grounding; a bare GP search has no world knowledge.
+
+### 6.4 The safety payoff the thesis already saw
+The thesis notes that a final model with a **low prior** signals the series has
+drifted **outside the transfer domain** — an OOD / "don't trust this" flag (it
+cites Amodei et al.). The LLM version makes this sharp and actionable: if the data
+pull the posterior far from the LLM's stated prior, you have *detected a series
+the LLM's world knowledge does not cover*, and you can surface exactly **which**
+prior assumption the data violated, in words. A calibrated, explainable
+distribution-shift detector falls straight out of the architecture — a genuinely
+modern, valuable capability the 2019 version could only gesture at.
+
+### 6.5 Practical feasibility & environment caveats
+A 0.5–3B model (Qwen2.5-0.5B/1.5B, Llama-3.2-1B/3B) runs on modest hardware;
+LoRA via `peft`/`trl` is an afternoon on one GPU; serving via `transformers` or
+`vllm`. Caveats to flag honestly: (a) this **remote execution environment's
+network policy may block model/weight downloads** (Hugging Face egress) and has
+no guaranteed GPU — so LLM work may need a different machine or an API-based model
+rather than a locally fine-tuned one; (b) for the in-context route, an API model
+is simplest and needs no GPU at all. Decide local-vs-API based on whether offline/
+private operation is a requirement.
+
+---
+
+## 7. Tier 4 — what would supersede CTL entirely (context, not a plan)
+
+For pure forecasting accuracy you would now reach for time-series **foundation
+models** (Chronos, TimeGPT, Moirai) — transformers pretrained on millions of
+series, strong zero-shot, but black-box and poorly calibrated. **Neural
+processes** amortise GP inference with uncertainty but yield no structure.
+**Normalising flows over GP hyperparameters** are more expressive priors but less
+interpretable.
+
+The CTL niche none of these fill: **an interpretable, calibrated statement of
+structure** — "linear trend × 24-hour periodic + smooth residual, and here's how
+confident I am." That is what regulated and scientific domains (health, finance,
+climate) actually need, and it is the reason to keep building on this idea rather
+than replace it.
+
+---
+
+## 8. Revised plan and the first move
+
+**Phase 0 — decide what project this is (cheap, do first).**
+0.1 In-memory pipeline skeleton (§4) so everything after is run-and-read.
+0.2 Experiment B, the identifiability probe (§2): full-optimisation fit of all
+    structures to ground-truth draws. Answers H3 before any machinery is built.
+
+**Phase 1 — the original, done right (the faithful redo).**
+1.1 GPyTorch compositional GP engine (§3.6).
+1.2 Tree-based, unambiguous grammar + closed-form LOO score (§3.2).
+1.3 Exhaustive enumeration → exact posterior (§3.1).
+1.4 Model averaging for prediction (§3.3); empirical-Bayes `c` (§3.4).
+1.5 **Rerun the thesis experiments.** Does RBF+Periodic recovery beat 0%? → H1 vs H3.
+
+**Phase 2 — better extraction.**
+2.1 Hierarchical-Bayes grammar, `c` marginalised (§5.1).
+2.2 Retrieval-conditioned prior (§5.2).
+2.3 Spectral-mixture prior + spectral pre-filter (§5.3–5.4) — the deep reframe.
+
+**Phase 3 — the LLM, done right.**
+3.1 Time-series feature extraction (FFT/ACF/trend tests) → prompt.
+3.2 In-context prior; zero-shot prior; both vs. learned PCFG (§6.2).
+3.3 The synthesis run (§6.3) and the OOD/trust signal (§6.4).
+3.4 Only if warranted: format/calibration LoRA or RL-with-GP-reward (§6.1).
+
+**Phase 4 — scale & real data.** SVGP for N≫1000; UCR / electricity / climate;
+honest baselines (incl. a foundation-model forecaster for the prediction metric).
+
+**The first move is Phase 0.** It is cheap, needs none of the fancy parts, and it
+tells us whether we are fixing an optimisation bug (H1, Tier 1 finishes the story)
+or doing genuine weak-likelihood prior research (H3, Tiers 2–3 become the point).
+Everything else should wait on that answer.
