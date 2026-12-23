@@ -149,37 +149,51 @@ class GP:
         f = 0.5 * self.y @ a + np.log(np.diag(cf[0])).sum() + n / 2 * np.log(2 * np.pi)
         return f, np.array(g)
 
-    def _inits(self, rng, restarts):
-        r = self.y - np.polyval(np.polyfit(self.x, self.y, 1), self.x)
-        P = np.abs(np.fft.rfft(r, 4 * len(r))) ** 2
-        f = np.fft.rfftfreq(4 * len(r), (self.x[-1] - self.x[0]) / (len(r) - 1))
+    def _peaks(self):
+        """Candidate periods: strongest local maxima of the periodogram, both
+        of the detrended series and with slow variation removed as well."""
+        n, out = len(self.y), []
+        f = np.fft.rfftfreq(8 * n, (self.x[-1] - self.x[0]) / (n - 1))
         lo, hi = self.B["per"]
-        ok = (f >= 1 / hi) & (f <= 1 / lo)
-        order = np.argsort(-P[ok])
-        peaks = [1 / f[ok][order[0]]]
-        for j in order:
-            if all(abs(np.log(1 / f[ok][j] / q)) > 0.3 for q in peaks):
-                peaks.append(1 / f[ok][j])
-            if len(peaks) == 3:
-                break
+        for deg, take in ((1, 3), (min(7, n // 4), 3)):
+            r = self.y - np.polyval(np.polyfit(self.x, self.y, deg), self.x)
+            P = np.abs(np.fft.rfft(r, 8 * n)) ** 2
+            j = np.flatnonzero((P[1:-1] > P[:-2]) & (P[1:-1] >= P[2:])) + 1
+            j = j[(f[j] >= 1 / hi) & (f[j] <= 1 / lo)]
+            out += list(1 / f[j[np.argsort(-P[j])][:take]])
+        return out or [hi / 2]
+
+    def _inits(self, rng, restarts):
+        """Screen many starting points, keep the most promising."""
+        peaks = self._peaks()
         base = dict(var=0.5, ell=0.5, wid=1.0, off=0.5, noise=0.1)
-        for m in range(restarts + 1):
-            th, np_ = [], 0
-            for k in self.kinds:
-                if k == "per":
-                    v = peaks[(m + np_) % len(peaks)]; np_ += 1
-                    th.append(np.log(v) + 0.05 * rng.normal() * (m > 0))
-                else:
-                    th.append(np.log(base[k]) + rng.normal() * (m > 0))
-            yield np.clip(th, *np.array(self.bounds).T)
+        cand = []
+        for m in range(8 * (restarts + 1)):
+            jit = m >= len(peaks)
+            th = [np.log(peaks[m % len(peaks)] if i == 0 or not jit else rng.choice(peaks))
+                  + 0.02 * jit * rng.normal() if k == "per"
+                  else np.log(base[k]) + jit * rng.normal()
+                  for i, k in enumerate(self.kinds)]
+            th = np.clip(th, *np.array(self.bounds).T)
+            cand.append((self.nll(th)[0], m, th))
+        cand.sort(key=lambda c: c[:2])
+        # best start for each distinct leading period, then the next best
+        per = self.kinds.index("per") if "per" in self.kinds else None
+        seen, first, rest = [], [], []
+        for f, m, th in cand:
+            new = per is not None and all(abs(th[per] - q) > 0.08 for q in seen)
+            if new:
+                seen.append(th[per])
+            (first if new else rest).append(th)
+        return (first[:6] + rest)[:max(8, restarts + 1)] if per is not None else rest[:restarts + 1]
 
     def fit(self, restarts=4, seed=0):
-        best = None
-        for th0 in self._inits(np.random.default_rng(seed), restarts):
-            o = minimize(self.nll, th0, jac=True, method="L-BFGS-B",
-                         bounds=self.bounds, options=dict(maxiter=150))
-            if best is None or o.fun < best.fun:
-                best = o
+        def go(th0, it):
+            return minimize(self.nll, th0, jac=True, method="L-BFGS-B",
+                            bounds=self.bounds, options=dict(maxiter=it))
+        runs = [go(t, 20) for t in self._inits(np.random.default_rng(seed), restarts)]
+        runs = sorted(runs, key=lambda o: o.fun)[:3]          # finish the best three
+        best = min((go(o.x, 200) for o in runs), key=lambda o: o.fun)
         self.th, n, k = best.x, len(self.y), len(best.x)
         K = self._K(self.th, self.x, self.x)[0]
         K[np.diag_indices(n)] += self._s2(self.th) + 1e-8

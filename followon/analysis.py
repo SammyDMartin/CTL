@@ -2,7 +2,7 @@
 import json, os, sys
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from ctl.engine import Grammar, canonical, choose_c, classes, name, posterior
+from ctl.engine import RULES, canonical, classes, name, posterior, productions
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SP = classes(3)
@@ -11,6 +11,43 @@ KINDS = ["LIN", "RBF", "PER", "RBFPER"]
 TRUTH = dict(LIN=canonical(("LIN",)), RBF=canonical(("RBF",)), PER=canonical(("PER",)),
              RBFPER=canonical(("RBF", "+", "PER")))
 SIZES = [10, 20, 40, 80]
+# Vectorised equivalent of ctl.engine.Grammar (checked in tests below).
+CLS = list(SP)
+RID = {(l, r): i for i, (l, r) in enumerate((l, r) for l in RULES for r in RULES[l])}
+LEFT = np.array([list(RULES).index(l) for l, _ in RID])
+M = np.zeros((sum(map(len, SP.values())), 24)); OWN = np.zeros(len(M), int); SHARE = {}
+_i = 0
+for _j, _k in enumerate(CLS):
+    _a = _i
+    for _s in SP[_k]:
+        for _r in productions(_s):
+            M[_i, RID[_r]] += 1
+        OWN[_i] = _j; _i += 1
+    SHARE[_k] = M[_a:_i].mean(0)
+
+
+class Grammar:
+    def __init__(self, corpus, space, c):
+        n = sum((SHARE[k] for k in corpus), np.zeros(24))
+        n = np.ones(24) if np.isinf(c) else n + c / 24
+        self.lp = M @ np.log(n / np.bincount(LEFT, n)[LEFT])
+
+    def logprior(self, space=None):
+        v = np.full(len(CLS), -np.inf); np.logaddexp.at(v, OWN, self.lp)
+        return dict(zip(CLS, v - np.logaddexp.reduce(v)))
+
+
+_memo = {}
+
+
+def choose_c(corpus, space=None):
+    key = tuple(sorted(corpus))
+    if key not in _memo:
+        _memo[key] = max(10.0 ** np.arange(-9, 5), key=lambda c: sum(
+            Grammar(corpus[:i] + corpus[i + 1:], SP, c).logprior()[k] for i, k in enumerate(corpus)))
+    return _memo[key]
+
+
 FLAT = Grammar([], SP, np.inf).logprior(SP)
 R = json.load(open(os.path.join(HERE, "results.json")))
 

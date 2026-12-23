@@ -406,8 +406,8 @@ than replace it.
 > reimplementation fitted noisy data with no observation-noise term, so the true
 > kernel could not explain the data and nearly always lost. The original 2019
 > code did not have this fault. The corrected engine is `ctl/engine.py`, the
-> corrected study is in `followon/`, and the results are in
-> `CTL_complete.pdf`. The qualitative remarks on Phases 1 and 2 below came from
+> corrected study is in `followon/`, and its results are
+> not final yet (see `HANDOFF.md`). The qualitative remarks on Phases 1 and 2 below came from
 > the faulty runs and should not be relied on. The LLM prior has never been run.
 > Two further faults in the older modules: `mh_sample()` omits the proposal
 > (Hastings) correction in the thesis's Algorithm 1, and `grammar.py` does not
