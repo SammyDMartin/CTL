@@ -112,6 +112,9 @@ def mh_sample(
     """
     Metropolis-Hastings kernel structure search.
 
+    NOT the thesis's sampler: the proposal (Hastings) ratio is omitted, so this
+    does not converge to the posterior. Use ctl/engine.py, which enumerates.
+
     The proposal is always the uninformed (c=∞) step-back/step-forward policy;
     the acceptance ratio uses the full informed grammar (matching Algorithm 1).
     """

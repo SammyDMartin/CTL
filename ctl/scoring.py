@@ -11,11 +11,15 @@ import warnings
 import numpy as np
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.exceptions import ConvergenceWarning
+from sklearn.gaussian_process.kernels import ConstantKernel, WhiteKernel
 from scipy.linalg import solve_triangular
 
 
 def _fit_gp(X: np.ndarray, y: np.ndarray, kernel, n_restarts: int = 5
             ) -> GaussianProcessRegressor:
+    # A signal variance and an observation-noise term are essential: without
+    # them the true structure cannot explain noisy data and always loses.
+    kernel = ConstantKernel(1.0) * kernel + WhiteKernel(0.1, (1e-6, 1e1))
     gp = GaussianProcessRegressor(
         kernel=kernel,
         n_restarts_optimizer=n_restarts,

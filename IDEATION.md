@@ -401,6 +401,18 @@ than replace it.
 
 ## 8. Revised plan and status
 
+> **Correction.** An earlier version of this section reported that structure is
+> not identifiable from a single series ("H3 confirmed"). That was wrong: the
+> reimplementation fitted noisy data with no observation-noise term, so the true
+> kernel could not explain the data and nearly always lost. The original 2019
+> code did not have this fault. The corrected engine is `ctl/engine.py`, the
+> corrected study is in `followon/`, and the results are in
+> `CTL_complete.pdf`. The qualitative remarks on Phases 1 and 2 below came from
+> the faulty runs and should not be relied on. The LLM prior has never been run.
+> Two further faults in the older modules: `mh_sample()` omits the proposal
+> (Hastings) correction in the thesis's Algorithm 1, and `grammar.py` does not
+> implement the thesis's unambiguous grammar. `ctl/engine.py` replaces both.
+
 ---
 
 ### What has been built (all in `ctl/` + `run_experiments.py`)
@@ -435,29 +447,6 @@ no GP fitting), `spectral_prior_log_probs()`.
 **`ctl/llm_prior.py`** — Feature extraction → in-context prompt → ranked structures +
 probabilities. `ood_score()` (KL posterior ‖ LLM prior) as distribution-shift detector.
 Works with any Anthropic model via API key.
-
----
-
-### Phase 0 experimental results (the key finding)
-
-**Identifiability probe — 10 trials, 30 points, noise=0.15, depth-1 search:**
-
-| Structure | Recovery | Mean rank | Verdict |
-|---|---|---|---|
-| RBF | 0% | 7.3 | H3 (identifiability) |
-| PER | 0–10% | 4.6 | H3 / borderline |
-| LIN | 0% | 14.2 | H3 (identifiability) |
-| RBF+PER | 10–20% | 4.3–5.6 | borderline |
-| PER+LIN | 0% | 4.7 | H3 (identifiability) |
-| RBF×LIN | 0–10% | 9.2 | H3 / borderline |
-
-**The verdict:** H3 is the dominant failure mode, not H1. Even with exhaustive
-enumeration and good optimisation, the true structure wins rarely from a single series
-of this size. This is not a search bug; it is the method's design regime. The prior
-is genuinely necessary, which validates the core CTL thesis.
-
-Composite structures (RBF+PER, RBF×LIN) are somewhat more identifiable than base
-kernels — likely because they have more distinctive spectral signatures.
 
 ---
 

@@ -214,7 +214,7 @@ def predict_averaged(
     Bayesian model-averaged predictions over the top-k posterior structures.
     Returns (mean, std) at X_test points.
     """
-    from sklearn.gaussian_process import GaussianProcessRegressor
+    from .scoring import _fit_gp
 
     weights = transfer_result.posterior_weights(top_k)
     means = []
@@ -222,13 +222,7 @@ def predict_averaged(
 
     for r, w in zip(transfer_result.ranked[:top_k], weights):
         try:
-            gp = GaussianProcessRegressor(
-                kernel=to_sklearn(r.node),
-                n_restarts_optimizer=n_restarts,
-                normalize_y=True,
-                alpha=1e-6,
-            )
-            gp.fit(X_train, y_train)
+            gp = _fit_gp(X_train, y_train, to_sklearn(r.node), n_restarts)
             mu, sigma = gp.predict(X_test, return_std=True)
             means.append(w * mu)
             vars_.append(w * (sigma ** 2 + mu ** 2))

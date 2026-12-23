@@ -4,7 +4,8 @@ Probabilistic Context-Free Grammar for kernel structures.
 Differences from the original:
 - Full Dirichlet posterior with concentration c (empirical Bayes c via LOO)
 - Leave-one-out grammar construction so each series' prior excludes itself
-- Production rule counting matches the thesis's X_B unambiguity scheme
+- NOTE: counts parent/child node types; this is not the thesis's unambiguous
+  X_B grammar. ctl/engine.py implements that.
 """
 
 from __future__ import annotations
