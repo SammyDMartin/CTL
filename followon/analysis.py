@@ -49,7 +49,9 @@ def choose_c(corpus, space=None):
 
 
 FLAT = Grammar([], SP, np.inf).logprior(SP)
-R = json.load(open(os.path.join(HERE, "results.json")))
+# Set CTL_RESULTS=results_STALE.json to load the superseded run (diagnostics).
+_f = os.path.join(HERE, os.environ.get("CTL_RESULTS", "results.json"))
+R = json.load(open(_f)) if os.path.exists(_f) else []
 
 
 def rows(set_, true, n=None):
@@ -167,6 +169,8 @@ def compute():
 
 
 if __name__ == "__main__":
+    if not R:
+        sys.exit("No results.json: run followon/study.py first")
     o = compute()
     json.dump(o, open(os.path.join(HERE, "summary.json"), "w"), indent=1)
     print(json.dumps(o, indent=None))

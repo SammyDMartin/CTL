@@ -27,7 +27,8 @@
 - `followon/study.py` -> `results.json` -> `analysis.py` -> `summary.json` ->
   `figures.py`. `figures.py` has never been run.
 - `followon/test_engine.py`: gradients, leave-one-out, grammar equivalence.
-- `followon/diagnostics/`: the scripts behind the finding below.
+- `followon/diagnostics/`: the scripts behind the finding below. Run them with
+  `CTL_RESULTS=results_STALE.json`; they reuse its series and old scores.
 
 ## The open problem: period initialisation
 `GP._inits` starts the period from periodogram peaks, which miss the true period
