@@ -1,0 +1,1851 @@
+Compositional Transfer Learning
+         in Time Series
+
+
+
+
+           Samuel Martin
+
+
+
+          Master of Science
+         Artificial Intelligence
+         School of Informatics
+        University of Edinburgh
+                 2019
+                                     Abstract
+A new method for the compositional transfer of abstract kernel structure between
+time series is proposed, developed and evaluated, the Covariance Tree Learner (CTL).
+The CTL exploits recurring structure between related time series by accumulating
+counts from successful greedy searches over compositional kernels, generating tran-
+sition probabilities using a probabilistic context free grammar (PCFG) and using them
+to build an informed prior over all reachable kernels.
+   Although not the first method of compositional transfer learning in the domain of
+time series, the CTL has some features that can inform future research in machine
+learning and cognitive science. It can abstract kernel structures away from kernel pa-
+rameters, which captures an aspect of human function learning that is hard to model.
+This also enables it to perform better than baseline models at both structure discovery
+and prediction in certain specific situations. This ability, as well as its limitations, are
+confirmed by predictive and interpretive experiments performed on simulated data.
+
+
+
+
+                                             i
+Acknowledgements
+
+I would like to thank my thesis advisor Dr Chris Lucas for his help and advice in
+refining these ideas.
+
+
+
+
+                                        ii
+                        Table of Contents
+
+
+1   Background                                                                          1
+    1.1   Introduction . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .    1
+    1.2   Time Series Prediction . . . . . . . . . . . . . . . . . . . . . . . . .      3
+          1.2.1   Transfer Learning . . . . . . . . . . . . . . . . . . . . . . . .     4
+    1.3   Gaussian Processes . . . . . . . . . . . . . . . . . . . . . . . . . . .      4
+          1.3.1   Compositional Kernels . . . . . . . . . . . . . . . . . . . . .       5
+          1.3.2   Virtues and Problems of GPs . . . . . . . . . . . . . . . . . .       6
+          1.3.3   Why Gaussian Processes? . . . . . . . . . . . . . . . . . . .         7
+    1.4   Automatic Bayesian Covariance Discovery (ABCD) . . . . . . . . . .            8
+    1.5   Incorporating Priors . . . . . . . . . . . . . . . . . . . . . . . . . . .   11
+          1.5.1   Probabilistic Context Free Grammars . . . . . . . . . . . . .        13
+          1.5.2   Rational Rules . . . . . . . . . . . . . . . . . . . . . . . . .     15
+    1.6   Transfer Learning and Compositionality . . . . . . . . . . . . . . . .       16
+          1.6.1   Multitask ABCD Methods . . . . . . . . . . . . . . . . . . .         16
+          1.6.2   The Latent Kernel Model . . . . . . . . . . . . . . . . . . . .      17
+
+2   Method and Results                                                                 20
+    2.1   The Covariance Tree Learner . . . . . . . . . . . . . . . . . . . . . .      20
+          2.1.1   Defining the Algorithm . . . . . . . . . . . . . . . . . . . . .     20
+          2.1.2   Solving the intractable integrals . . . . . . . . . . . . . . . .    23
+          2.1.3   Metropolis-Hastings . . . . . . . . . . . . . . . . . . . . . .      25
+    2.2   Experiments . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .    26
+    2.3   ABCD Implementation - CTL02 . . . . . . . . . . . . . . . . . . . .          27
+          2.3.1   Evaluating CTL02 . . . . . . . . . . . . . . . . . . . . . . .       28
+          2.3.2   Structure Recovery . . . . . . . . . . . . . . . . . . . . . . .     29
+          2.3.3   Prediction . . . . . . . . . . . . . . . . . . . . . . . . . . . .   30
+    2.4   The Metropolis-Hastings Searcher . . . . . . . . . . . . . . . . . . .       30
+
+
+                                            iii
+         2.4.1   Structure Recovery . . . . . . . . . . . . . . . . . . . . . . .     32
+         2.4.2   Prediction . . . . . . . . . . . . . . . . . . . . . . . . . . . .   37
+   2.5   Conclusions . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .    38
+
+Bibliography                                                                          41
+
+A Regression and Gaussian Processes                                                   44
+
+B The Optimiser                                                                       47
+
+
+
+
+                                           iv
+                                Chapter 1
+
+                             Background
+
+
+1.1    Introduction
+
+Humans currently possess a large advantage over most machine learning methods in
+many areas of prediction and model-building; a significant reason for this advantage
+is our ability to transfer knowledge between dissimilar domains that may only share
+particular components or may be similar only on a very abstract level; ’Transfer learn-
+ing and learning-to-learn’[1] are significant and hard to replicate features of human
+thought. Compositionality, understanding large structures as made up of simpler com-
+ponents hierarchically arranged, with the arrangement of the components entirely de-
+termining the whole, is also an essential feature of human thought and of many ma-
+chine learning models[1].
+   When making predictions, humans are capable of certain kinds of generalisation
+that are difficult to capture in machine learning models, because we are able to reuse
+components of our internal representations in many different contexts. We see exam-
+ples of compositional structure and reuse[2] in areas from morphology and syntax in
+language[1] to the human visual system[3].
+   Let us focus on the domain of time series prediction. If a human learner was
+presented with a series of time series plots which all included some periodic variation
+as a component, even if they were dissimilar in many other ways, the human learner
+would successfully generalise from this information and expect to see more periodic
+functions in future time series[4]. Two things are going on here.
+   The functions seen by the learner have been understood compositionally, as being
+made out of simpler components hierarchically arranged and the learner has made an
+abstract judgement of similarity - that even though the functions are different in many
+
+
+                                           1
+Chapter 1. Background                                                                 2
+
+
+
+
+Figure 1.1: Figure from [5] showing two non-compositional and one compositional (far
+right) extrapolations of a function. Human learners intuitively prefer the compositional
+model.
+
+
+ways, and specific parameters like the period and amplitude of the periodic functions
+may be different, there is a common element; the bare fact that the functions are all
+periodic. In many contexts, this bias towards compositionality would be reliable, be-
+cause compositionality is often a feature of real world phenomena that change over
+time. To take a simple example; time series graphing temperature, solar irradiance and
+electricity consumption in a city over several years will all share periodic variations
+over a day and a year.
+   These abilities to extract components from memory, build compositional models
+and abstract away from particular settings of parameters have been demonstrated in
+experiments with humans making function predictions [5][4]. If we add to this the
+fact that humans are superior to many existing ML models in some time series pre-
+diction tasks,[4] this suggests an important area of research - Compositional Transfer
+Learning; replicating these abilities to break down time series into components and
+generalise to produce a prior belief that future data will share components or abstract
+structure with data already observed.
+   Even though compositional transfer learning methods do now exist, it is difficult
+for any existing model to fully capture the inductive biases and model-building abil-
+ities of human learners[4]. This project introduces a new method of compositional
+transfer learning using compositional Gaussian Process (GP) models, the Covariance
+Tree Learner (CTL), which constructs a transfer-learned prior over an infinite domain
+of compositional kernel models.
+   Although not the first method of compositional transfer in GPs, the CTL is novel
+as a GP-based compositional transfer method because unlike existing compositional
+transfer methods it is able to replicate a feature of human model-building; our abil-
+ity to extract the ’abstract structural properties’[1] of a phenomenon independent of
+Chapter 1. Background                                                                3
+
+
+particular parameters. A human learner observing oscillating pendulums, for exam-
+ple, could notice that they are all periodic, and form a generalised prior that future
+pendulums will be periodic, without assuming anything about their periods.
+    Having outlined in general terms what the CTL aims to achieve, we will now pro-
+vide the theoretical background necessary to fully understand this method, its motiva-
+tion and its benefits.
+    We will first define the problem area, and how we will know if transfer learning
+in the domain of time series has occurred (1.2), then outline the properties of compo-
+sitional GP models (1.3) and the first method for automatically producing them - the
+ABCD (1.4). Then, since the CTL operates by incorporating a prior into its composi-
+tional GP model building, we will explain how priors over a wide domain of GP ker-
+nels can be defined and used in conjunction with fitted kernels to produce a posterior
+prediction, (1.5). Then, we will summarise existing work on compositional transfer
+GP models (1.6), to justify our claim that CTL is novel for being capable of learning
+only the abstract structural properties independent of particular parameters. With the
+background in place, we will move on to define the CTL algorithm and how it is able
+to generate a Markov chain that converges to the predictive posterior of a time series
+given a transfer-learned abstract structural prior (2.1) and the marginal likelihood of
+the training data. A baseline, non-transfer compositional GP method, ABCD is then
+implemented and tested (2.3) so that when the final CTL implementation is produced,
+it has a suitable baseline (2.4).
+    The comparisons between models are based on the accuracy of structure recovery
+from known ground truth synthetic data, and of predictions to held-out test sets in the
+future of that synthetic data. We find that the CTL performs significantly better at
+structure recovery of simple models than any baseline, and as well as or worse than
+the baseline models on more complex Kernels. There is also a suggestion that it has
+improved predictive accuracy over all baseline models.
+
+
+
+1.2     Time Series Prediction
+
+Time series prediction, trying to determine the future course of 1D data that varies
+over time, is a common machine learning task that presents unique difficulties. Models
+designed to deal with stationary distributions that work well at interpolating data are
+sometimes inadequate for extrapolation. As such many methods that are often used
+in machine learning, such as K-fold cross validation, must be modified in the specific
+Chapter 1. Background                                                                        4
+
+
+case of time series prediction; if we require a model that is predictive and not just
+descriptive, then the folds must be chosen carefully to ensure that the regions being
+predicted are in the future of the initial model fits. Additionally, these It is much better
+to use a validation set that is actually in the future of the training data if we wish
+the model to succeed in prediction rather than just interpolation, as this replicates the
+epistemic situation we are in when trying to predict the future of a time series.
+
+
+1.2.1      Transfer Learning
+
+The goal of the project is to construct a ’method for the compositional transfer of
+abstract structure between time series’. How are we to understand transfer learning,
+and how will we know if we have succeeded?
+    Transfer learning is the name for the class of methods that can produce improve-
+ment on a target task by using information gained from tasks which are dissimilar to
+the target task in some respects[6]. Torrey et al identify three ways in which trans-
+fer learning could improve performance. Compared to an equivalent model with no
+transfer learned data, the transfer learning could initialise the model to produce im-
+proved performance before training on the data (higher start). Alternatively, the learn-
+ing could initialise the model to produce an increased rate of improvement during
+training (higher slope). Finally, the learning could lead to the model finding a bet-
+ter overall solution when it converges (higher asymptote) [6]. We will return to these
+conditions in the section on Experiments.
+
+
+
+1.3        Gaussian Processes
+
+Gaussian processes are a non-parametric regression method which define a covariance
+matrix over an arbitrary number of points using a kernel function. The value of the pre-
+dictive distribution from a GP at point f given the covariance Σ and the mean function
+µ is [7]
+                                        1
+                     p(Σ, µ) = |2πΣ|− 2 exp ( − 12 ( f − µ)> Σ−1 ( f − µ))               (1.1)
+
+Where the covariance Σ is produced by a GP kernel function and has dimensions NxN,
+where N is the number of data points. The covariance matrix must be calculated from
+the kernel function between each of the two points, cov[ fi , f j ] = k(x(i) , x( j) ). Once it
+                                                                        ¯ ¯
+has been calculated between each possible pair of points, the NXN covariance matrix
+can be filled out.
+Chapter 1. Background                                                                  5
+
+
+   There are many possible kernel functions, but the CTL and most other composi-
+tional Kernel models restrict themselves to RBF, Periodic and Linear Kernel functions.
+These functions have hyperparameters, like the period of the periodic kernel or the
+legthcale of the RBF kernel, which must be optimised by an optimiser. Appendix
+A provides a more complete tutorial on Gaussian process models and Kernels, and
+defines the 3 Kernel functions used here - RBF, Periodic and Linear.
+
+
+1.3.1    Compositional Kernels
+
+A common method used to produce compositional models of time series is to a Gaus-
+sian Process (GP) model, where GP kernel functions have their parameters optimised
+via gradient descent and are combined into a single kernel that is used in GP regression.
+   Since Kernels are defined by their kernel functions, they obey the rules of real
+number algebra (not matrix algebra). It can be shown that any additive or multiplica-
+tive product of Kernel functions leads to a valid kernel function, one that is positive
+semidefinite [8]. Kernel functions therefore commute and associate, and can be added
+and multiplied together like functions in real number algebra[8]. These operations
+often (but not always) have the results that you would expect intuitively just by con-
+sidering the nature of the relations the kernels describe.
+
+
+
+
+Figure 1.2: Some examples of the Covariance functions and some random draws from
+Compositional kernels, from [8]
+
+
+   Adding Linear Kernels together just produces another linear kernel with different
+parameters, but adding two RBF kernels with different parameters does not lead to
+an RBF Kernel[8]. The result in the covariance function is two normal distributions
+Chapter 1. Background                                                                   6
+
+
+of different variance, added together, which in practical terms means that there will be
+both a short and long-term correlation effect between the points, as illustrated in figure
+1.1.
+   We see other intuitive effects of composing kernels. Multiplying an RBF kernel by
+a Periodic kernel leads to a ’locally periodic kernel’, which describes repeating varia-
+tion that dies off when you travel much further than ` away from the centre. Addition-
+ally, the rules of algebra work for linear kernels - multiplying linear kernels together
+lead to quadratic, quartic and higher order polynomial kernels.
+
+
+
+
+            Figure 1.3: Some Examples of Compositional Kernels, from [9]
+
+
+
+
+1.3.2    Virtues and Problems of GPs
+
+Gaussian process models are known for being able to wring impressive predictive ac-
+curacy out of highly sparse data[8]. Kernel functions are extremely useful for mod-
+elling small numbers of data points. If you attempted to train even a small neural
+network with a dozen weights to predict 10 data points you would end up over-fitting
+(more function values than data points) but a single RBF kernel theoretically only has
+2 optimisation parameters (hyperparameters) and is still highly flexible. In practice,
+Chapter 1. Background                                                                7
+
+
+most kernels will also have a mean function and a noise variance, so the model will
+have a few more parameters, but still far fewer than competitor models like neural
+networks[8].
+   GP kernel models can overfit, but generally only when overly complicated kernels
+are used. For example, adding ten periodic kernels together would still only give 30
+optimisation parameters (not including the global noise variance and mean functions),
+far fewer than for most neural networks.
+   The cost is that the covariance matrix must be calculated for each time series; this
+covariance matrix must be turned into predictions by inputting it into a multivariate
+Gaussian.
+   Calculating the covariance of the GP is of time order DN 2 and inverting it, as
+with inverting any matrix, is of time order N 3 [7]. Although there now exist various
+methods, such as the grid interpolation kernel, that are designed to reduce this cost
+they also lower the chance of the optimisation reaching the global minimum[10]. This
+is not a major problem for simple kernel functions such as the Linear kernel, which
+always has a single minimum. For a complex compositional GP, the grid interpolation
+kernel failed to fit good parameters in our experiments.
+
+
+1.3.3   Why Gaussian Processes?
+
+We have chosen compositional GP methods as the domain in which to attempt com-
+positional transfer learning for several reasons. First, because compositional GP mod-
+els and competitor compositional transfer learning models already exist[11], and sec-
+ond because GPs have some features that already suggest connections to human-like
+model-building and prediction.
+   Recent work has demonstrated that when humans are asked to make a prediction,
+the results tend naturally to resemble the predictions of compositional GP models[4]
+more than those of other machine learning methods. The specific GP model devel-
+oped in ’the Human kernel’ aimed to produce a prior over models from experimental
+psychology data gathered from the actual predictions of humans[4].
+   The expectation was that the ’human kernel’ would transfer over some of the in-
+ductive biases of humans mentioned in 1.1 - our preference for simplicity, composi-
+tionality and reuse of structures in a way that would both match the actual predictions
+of humans and improve predictive accuracy overall[4].
+   The study concluded that, compared to standard non-compositional kernels like
+Chapter 1. Background                                                                   8
+
+
+RBF or Periodic, the predictions of human learners tend to have an even stronger bias
+towards simplicity (even though ordinary GP kernels already have a strong bias to-
+wards simplicity). It was ’possible to extract kernels that reproduce qualitative features
+of human inductive biases’ and this did produce improvements in predictive accuracy
+on certain tasks[4].
+   Additionally, and unlike neural networks, GP models are build of easily inter-
+pretable building blocks. The meaning of the parameters of a simple Kernel like a
+periodic or RBF function is always clear; this interpretable compositionality has a re-
+semblance to the explicit model-building that humans are capable of [12] [1]. GPs ori-
+gianlly developed out of research on neural networks, and have been seen as a ’poten-
+tial replacement’ for them in areas where interpretability is key and data is sparse[12],
+   Despite these promising features of GP models, neural networks are better known
+for their ability to automatically discover structure in data; simple Kernels like RBF
+are incapable of extrapolation or structure discovery, and simply allow us to interpolate
+existing data. What does it matter how interpretable a kernel is or how human-like its
+model fits are? If kernel models cannot be used to automatically discover structure
+in data, then using them for compositional transfer learning will not be possible[12].
+However, there now exist methods for automatically discovering structure by fitting an
+arbitrary compositional kernel to data.
+
+
+
+1.4     Automatic Bayesian Covariance Discovery (ABCD)
+
+Choosing compositional kernels usually requires much human specialist knowledge,
+so methods for automatically discovering the best GP kernel structure have been sought
+out and developed, beginning with Automatic Bayesian Covariance Discovery (ABCD)
+in 2013 [9]. Their search algorithm is intended to ’mirror the scientific discovery
+process’[9]. The ABCD is a component of a system for producing interpretable time
+series decompositions along with human-readable descriptive reports of them. It was
+proposed in 2013 and completed in 2014[13].
+   Autostat was successful on its original training data but has several weaknesses as
+an implementation. The greedy best-first search it employs often leads to a failure to
+find the optimal model, and it has a tendency to over-fit (or, equivalently, to produce
+overly confident extrapolations)[14].
+   Beginning with a root node (in their case, a white noise kernel which gives an
+identity matrix covariance, i.e. zero correlation between the points), the kernel search
+Chapter 1. Background                                                                     9
+
+
+begins by appending every available single kernel using every available operator to
+the root node - RBF, Periodic, Linear and Rational-Quadratic kernels (though this last
+kernel was later dropped as too uninterpretable[13]) to produce compositional kernels
+of the form A + B or A * B. Then, the training predictive log likelihood for each data
+set is calculated, the probability of the training data given the fitted model. This is used
+to calculate the BIC score of the model [9].
+
+
+                                 BIC = k ln(n) − 2 ln(ll)                             (1.2)
+
+
+   Where k is the number of optimisation parameters of the model, n is the number
+of data points and ll is the summed predictive likelihood of the training data given the
+kernel parameters of all the test points y. BIC is a model selection criteria meant to
+approximate the true marginal log likelihood (mll) over all parameters, by applying a
+complexity penalty proportional to k to penalise over-fitting.
+   Once all the BIC scores are accumulated, the ABCD simply picks the lowest score
+and takes that as the new active structure. It then performs the append operation again,
+repeating this recursively until either a predefined depth limit is reached or the best
+model is identified (no further models have improved BIC). This is greedy best-first
+search, with BIC serving as the utility score.
+   Greedy best-first search has no guarantees to converge on the global optimum, and
+theoretically the result of such a search could be almost arbitrarily bad[15]. In practice,
+argue Duvenaud et al, the results of the search will be good enough to be useful and
+easily interpretable[8].
+   The four data sets used in the 2013 paper - Mauna Loa temperature, Airline usage,
+Solar irradiance, airline passengers and methane emissions, appear to be a standard
+example set and are used by the majority of the papers discussed in this thesis. In the
+original ABCD paper, the model’s effectiveness in extrapolating and interpolating was
+demonstrated on these data sets. Additionally, they demonstrate their model’s ability
+to recover structural ’ground truths’ by running an ABCD search on synthetic data that
+returned a Kernel with the same kernel structure as the compositional kernel that the
+data was originally drawn from[9][13].
+   These three approaches to confirmation - extrapolating and interpolating on real
+data sets and rediscovering the structural ground truth of synthetic data, are shared by
+the majority of papers that assess compositional GP models.
+   For example, in a time series data set of temperature at Mauna Loa, ABCD was able
+Chapter 1. Background                                                                     10
+
+
+to automatically discover a compositional kernel - RBF ∗(Periodic+RationalQuadratic)
+that represented the short-term periodic variation of the data embedded within an over-
+all increasing trend[9].
+
+
+
+
+      Figure 1.4: Successive greedy best-first fits to the Mauna Loa data from [9]
+
+
+   However, this case also illustrates a weakness of the greedy best-first search algo-
+rithm. The final fit to the Mauna Loa data set had an extremely narrow confidence
+interval, overfitting - this tendency to overfit or focus on unrealistically specific struc-
+tures is partly due to the fact that models are scored by BIC on the training set, instead
+of predictive probabilities on a validation set [9].
+   Since greedy best-first search is known to have no convergence guarantees, one
+possibility if we wish to improve upon the original ABCD is to introduce an algorithm
+that does have convergence guarantees, like iterative deepening search[15]. But em-
+ploying a method that will force an even higher Maximum likelihood estimate is likely
+to worsen the overfitting problem; we need a way to expand the space of models under
+consideration to make it more realistic.
+   A better approach to improving the performance of ABCD may come from explic-
+itly incorporating a well-justified prior distribution with a support sufficient to cover all
+the models ABCD might explore. We can then approximate the posterior probability
+using model averaging or monte carlo methods, and make draws from it to produce a
+more realistic predictive distribution.
+Chapter 1. Background                                                                   11
+
+
+1.5     Incorporating Priors
+
+We have seen that a plausible way to deal with the problem of over-fitting or over-
+confidence in one particular kernel structure on ABCD is to actually incorporate well-
+justified prior beliefs about the probabilities of different kernels[14]. For this approach
+to be well-justified, our prior must have a very wide support (space of models under
+consideration), ideally this space should be the space of all models that could be used
+to predict the data. [14].
+                             Z Z              Z                             
+               p(y|x, D) =         p(k, θ)         p(y|x, f )p( f |D, k, θ)d f dθdk   (1.3)
+
+   Where D is the domain of possible kernel compositions (all the kernel composi-
+tions that ABCD can produce)[14], x is the function values, y is the target values, k
+is the specific kernel being fitted and θ are the kernel k’s parameters. This integral is
+intractable for many reasons.
+   The ABCD can generate an infinite number of compositional Kernels, so we will
+have to integrate over an infinite number of kernels in a categorical, hierarchical dis-
+tribution to perform the integral over dk. For each kernel, we would then need to
+integrate over all possible kernel parameters dθ - while a compositional kernel might
+’only’ have at most 20 parameters, the function values depend complicatedly on each
+parameter choice (requiring a rerun of the construction of the covariance matrix) and
+there will probably be no exact solution to integrating over all the kernel parameters.
+The integral over the function values df given kernel k and parameters θ to obtain the
+probability is what must be done in any normal GP fitting and regression, so this is
+tractable.
+   How do we go about approximating the integrals over dθ and dk ? We will require
+a method of approximating the integral over parameters given a kernel and the integral
+over all kernels given a defined but infinite space of models - all the models that ABCD
+could find in its greedy best-first search.
+   Suppose that integrating over all kernel parameters is possible - we will discuss
+methods for performing this in section 2.1.2. If we can compute the probability of our
+targets y over all kernel parameters θ for a given kernel, then equation 1.6 from [14]
+becomes
+                                   Z          Z                         
+                    p(y|x, D) =        p(k)        p(y|x, f )p( f |D, k)d f dk        (1.4)
+Chapter 1. Background                                                                   12
+
+
+   The integral within the brackets is simply the ordinary process of GP prediction
+given the parameters and kernel. We can then marginalise out the particular kernels
+by obtaining their prior probabilities. It is not obvious how to do this either. If we re-
+stricted our attention to some limited set of options, we could define a prior probability
+distribution easily enough using the principle of indifference. However this is not ideal
+for ABCD. As Janz et al say, this leads to a ’set of possible kernel combinations [that]
+is finite and heavily limited” [14].
+
+
+
+
+Figure 1.5: Mauna loa data set from [14]. The initial best-first GP fit (left) and multiple
+fits averaged and weighted by their prior probabilities (right)
+
+
+   Support refers to the number of models that are possible (assigned nonzero proba-
+bility) according to the prior, or equivalently the number of models under consideration
+by the prior. The prior Janz defines ranges over the entire tree of models produced by
+ABCD to any depth, but it is uninformed, and does not incorporate any inductive biases
+towards models that are more plausible. What it does incorporate are general inductive
+biases towards model simplicity. Otherwise our prior loses any meaning. For exam-
+ple, we only have two kernel structures under consideration, and decide based on the
+principle of indifference that our prior on each kernels ought to be 0.5, then this is not
+a well justified prior probability because its support is tiny. Assuming that we have a
+prior defined over all usable kernels, the probability of the data given the entire space
+of models can be calculated.
+   When designing an uninformed prior, we generally want to follow the principle of
+indifference and Occam’s razor - that is, if the model structures are not different in a
+relevant way they should have the same prior probability, and all things being equal
+more complex models should be penalised to a greater degree[16]. Just adding in this
+uninformed prior solves many of the original problems with ABCD (its tendency to
+overconfidence and over-fitting), as Janz et al demonstrate, the models prediction on
+the original Mauna loa data-set become less overconfident[14].
+Chapter 1. Background                                                                 13
+
+
+   The question then becomes; how did Janz et al perform these tasks - defining a
+suitable uninformed prior over the space of models that could be reached by ABCD
+and then marginalising over them? The first task was accomplished using a Proba-
+bilistic Context-free grammar, and the second through Monte carlo methods - specifi-
+cally, Hamiltonian monte carlo[14]. As we will be employing a different Monte Carlo
+method for CTL, we will not go into detail on HMC used in Janz’s structure discovery
+method, but will explain the PCFG prior.
+
+
+1.5.1    Probabilistic Context Free Grammars
+
+Context free grammars developed out of language models intended to model hand-
+labelled syntax trees, but they can be used to describe any formal language. They
+consist of grammars of deterministic rules that describe how to move from a single start
+symbol to a terminal symbol by replacing strings of symbols one symbol at a time[15].
+In most situations, there is ambiguity where each final production has multiple different
+rule parses[17]. This ambiguity is unavoidable when building a CFG to model human
+language but it can be avoided in simpler or more formal languages.
+   The terminal symbols in a CFG must all be part of the alphabet of the actual formal
+language it is modelling, but the non-terminal symbols are placeholders for the patterns
+of terminal symbols that the CFG generates[15]. The ’productions’ describe rules for
+moving from non-terminal to terminal symbols in a particular language, or between
+different non-terminal symbols[18].
+   Then we can just introduce transition probabilities to turn Context Free Grammars
+into PCFGs. These are probabilities associated with each production that describe how
+likely they are to occur. The probabilities of all the possible productions that could be
+used on a given string must sum to 1.
+   If we wish to produce an informed prior, these probabilities can be produced very
+simply using the same justification as estimating the probabilities in Bayesian networks
+- simply count the total occurrence of one non-terminal and the count how often its
+successor non-terminal or terminal under a particular production rule occurs[18]. The
+ratio of the counts will, as the number of counts goes to infinity, converge to the true
+probability that the production rule is used. These counts can be accumulated over
+any number of parse trees, so long as the parse trees can all be described by the same
+PCFG. If we ignore ambiguity (the possibility that a string of symbols can be parsed
+in multiple ways), then things become simple, ’parse the corpus, increment a counter
+Chapter 1. Background                                                                     14
+
+
+for every rule in the parse, and then normalise to get probabilities.’[18].
+
+                                                  Count(A → B)
+                          p(A → B|T ) =      ∑                                         (1.5)
+                                           Tree⊂T   Count(A)
+
+
+   Once established, the prior probability of any given parse is given by the multi-
+plicative sum of the production use probabilities.
+
+
+                            p(s|G) = Πs0 <sn <sT p(sn → sn+1 )                         (1.6)
+
+
+   Where s0 is the start symbol, sT is the terminal symbol and sn are all the interme-
+diate nonterminal symbols.
+   PCFGs have an interesting property - once probabilities have been assigned to each
+production and normalised (so that the probabilities of all the productions that could
+be applied to a given symbol sum to 1), we automatically have a normalised prior on
+every possible string of terminal symbols (assuming that either there is no ambiguity
+or that we have a way to deal with ambiguity consistently)[18].
+   What is the relevance of this to creating a prior over GP structures. The original
+ABCD already defines a context-free grammar[9] with the following rules:
+
+
+                            Start → B, S → S + B, S → S × B
+
+   Where S can be any subexpression of the kernel structure, and B is one of the base
+kernels (RBF, Periodic, Linear). If we have a Kernel of the form (a+b)c, we could
+replace a+b using a + b → a + b + c, producing (a+b+c)c. We can turn this into a
+PCFG by assigning probabilities to every transition that could be performed between
+kernels, so (a + b + c)c would have a particular probability given by the multiplicative
+sum of its production probabilities.
+   This is how the prior in Janz’s Bayesian extension of ABCD was created. A PCFG
+with ’ fixed context-free rule probabilities’ (i.e. rule probabilities not affected by counts
+of rule use) for each transition rule will automatically produce a prior over all kernel
+structures that is normalised and has a simplicity bias[14]. This already takes us some
+of the way towards more human-like learning, as a wider space of models are under
+consideration, and this shows in the uncertainty ranges represented by the predictive
+distributions, but although it incorporates a prior with wide support, there is no oppor-
+tunity for transfer learning.
+Chapter 1. Background                                                                     15
+
+
+   The next question is, given this prior (and a marginal likelihood estimate) how do
+we incorporate them into inference to produce a posterior estimate? The Monte Carlo
+approximation method Janz used was was ’inspired by the use of Monte Carlo methods
+in decision tree inference’. We will examine one such method of posterior inference
+over a tree of models, though not in the domain of time series prediction.
+
+
+1.5.2    Rational Rules
+
+How can PCFGs be incorporated into a larger inference system? One useful method
+was given by Goodman et al, who describe a PCFG-based inference system for as-
+signing prior probabilities to logical sentences[17], in an attempt to create a Bayesian
+model of concept learning. This was an early attempt, repeated in models like [4], to
+create a Bayesian model of learning with humanlike priors. ’Rational rules’ uses a
+Dirichlet prior to assign probabilities to terminals consisting of logical sentences in an
+uninformed way - not based on previous learned experience. This prior has inductive
+biases towards simplicity and reuse - shorter compositions with fewer unique elements
+are preferred over their longer and more varied counterparts.
+   Goodman et al derive an uniformed Dirichlet prior over the logical sentences in
+their model [17]. A Dirichlet distribution is defined over a vector K of categorical
+options with concentration parameter αk for each available option[19]. Goodman et al
+set their α to 1 for all values to represent an indifferent prior, and then their Dirichlet
+prior for a given sentence is given by[20],
+
+                                                        β(count(YinF) + 1)
+               p(F|G) = Πs0 <sn <sT psn = Πs0 <sn <sT                                  (1.7)
+                                                               β(1)
+   Where Y is a particular parse and count(Y in F) represents counting the number of
+time production rule Y was used in formula F, rather than overall in the entire set of
+rules and β is the beta distribution - this is still an uninformed prior, since the probabil-
+ity of each production use does not depend on any information from other parses[20],
+but it is a more complex prior than the simple counts-based PCFG prior described in
+[18].
+   The other relevant aspect of ’rational rules’ is the method of moving from an un-
+marginalised prior and likelihood to a complete predictive posterior, using Monte Carlo
+methods. This is the same computational task performed by Janz’s probabilistic struc-
+ture discovery method[14], and that method. In both cases, the unnormalized prior and
+marginal likelihood estimates can be turned into predictive posteriors through the use
+Chapter 1. Background                                                                  16
+
+
+of Markov Chain Monte Carlo methods - Hamiltonian Monte Carlo in the case of the
+structure discovery and Metropolis-Hastings in the case of ’Rational rules’[14][17].
+We will explain the specific Monte Carlo method used by CTL, which derives from
+[17] in 2.1.3.
+   We have seen that there are established ways to use uninformed priors to improve
+the results of compositional kernel search. However, existing compositional GP trans-
+fer learning methods do not employ a method like [14] to produce predictions.
+
+
+
+1.6      Transfer Learning and Compositionality
+
+Suppose we want to use some outside information source from transfer learning, to
+improve the performance of a compositional GP model. As mentioned in the intro-
+duction, transfer learning is a natural approach in machine learning whenever a model
+appears to be falling short of ideal performance. Of the transfer learning models that
+use GPs, most are not able to break down the model hierarchically into its component
+kernels and transfer only those kernels that are relevant to the new data set; they ’share
+limitations that GP kernel structures are fixed or given’[11]. The few compositional
+transfer GP methods that do exist are discussed here[11].
+   What is the current state of the art in compositional transfer learning of GP kernels?
+We shall see that since 2013, two major methods of compositional transfer of GP
+kernels have been developed - multitask modifications to ABCD and the Latent Kernel
+Model.
+   In general, we can either incorporate an informed prior produced from transfer
+learning and use methods described in the previous section, or we could find a way to
+calculate the likelihood of the data given the GP kernel which can incorporate sharing
+the kernel with other data sets. Both the existing methods discussed take the second
+approach.
+
+
+1.6.1    Multitask ABCD Methods
+
+Multitask learning is transfer learning where one flexible model is fitted simultane-
+ously to different data sets - with GP models, it is known as multi-kernel learning[11].
+Multi-kernel learning has existed for several years and the ABCD has been extended
+to incorporate it. Although this constitutes transfer learning (since the fitted kernel
+depends on all the data sets so information from one time series is used to improve the
+Chapter 1. Background                                                                   17
+
+
+fit on another), and is potentially compositional, it is not ’compositional transfer learn-
+ing’ as the components of the GP model themselves are not recombined to produce
+task specific models. In the paper developing this relational multi-kernel learning, they
+’assume that there is a single, shared factor that determines the covariance pattern for
+multiple data sets within the same domain.’ [21]. This assumption is sometimes valid,
+but there are many domains where it does not hold.
+   If the training data consists of many different draws from the same compositional
+kernel - for example, RBF + Periodic, then the R-ABCD would successfully deter-
+mine this, as it would be able to learn a reusable kernel with fixed parameters but
+an adjustable scaling factor for each compositional kernel, by maximising the overall
+likelihood summed over all the time series under consideration[21].
+   However, this method would fail to discover shared components within a structure.
+For example, suppose our training data consists of equal numbers of samples from RBF
+and RBF + Periodic Kernels - there is no single compositional kernel shared among all
+the structures.
+
+
+1.6.2    The Latent Kernel Model
+
+The other, much more recent approach is inspired by already existing work on Gaus-
+sian Mixture models, where data is explained as a weighted combination of several
+mixture components - the LKM (latent kernel model). The idea is that, instead of
+modelling the data as being produced by one of a finite number of fixed dimensional
+Gaussians (as with a mixture model), we model the data as being produced by one of
+a finite set of possible kernels in the space of models defined by ABCD[11].
+   This Latent Kernel Model (LKM) method is able to transfer high-level structure
+and parameters between different data sets)[11] unlike the R-ABCD, by ’placing an
+Indian Buffet Process (IBP) prior over an indicator matrix that represents whether the
+time series share one or many of these additive kernels’[11], fitting both a data-specific
+kernel and a shared ’latent kernel’ to the available data. There is an unobserved, latent
+vector z for each time series that ’one-hot-encodes’ which of the possible kernel struc-
+tures D is generating the observed data. This is by analogy with mixture models[11].
+These vectors can be combined into a matrix of encoding vectors for each time se-
+ries. This matrix can then be learned, where the probabilities of each particular kernel
+structure being used depends on how often it was used in other time series.
+   This accomplishes the goal of compositional transfer learning - there is opportunity
+Chapter 1. Background                                                                   18
+
+
+
+
+Figure 1.6: The matrix that encodes kernel compositions used for each time series in
+the LKM being fitted[11]
+
+
+for useless kernel structures in the LKM to not be used to predict any particular time
+series.An LKM-based method can detect recurring structure and parameters at the top
+level of a hierarchical kernel and transfer the particular kernels between time series,
+so it can produce a task-specific kernel influenced by transfer learning, but it cannot
+rediscover recurring structure at lower levels of the kernel and reuse that so the specific
+kernels are all very closely related.
+   In some cases where R-ABCD fails, LKM succeeds. If the training data consists
+of an equal number of draws from RBF and RBF + PERIODIC Kernels, if the shared
+RBF Kernels had the same variance and lengthscale, then the LKM would learn a
+shared RBF kernel across the whole time series and a task-specific Periodic Kernel to
+half of the data set; in the tests provided, it has superior predictive accuracy[11].
+   However, if the shared structure was more complex; for example, if the data con-
+sisted of Linear*(RBF + Periodic) and RBF + Periodic kernel draws, there is no shared
+Kernel at the top level of the structure to be found.
+   LKM, like R-ABCD is also incapable of a certain kind of abstraction. Neither
+the LKM or the various multitask GP models can transfer successfully (acquire any
+improvement in predictive accuracy) if the parameters of the model structure are not
+also correlated. If a data set consists of random draws from RBF and RBF + Periodic
+kernels, all with random, different periods, lengthscales, noises, means and variances
+then even though there is a shared structure across all the Kernels, there are no specific
+kernels that are shared.
+   This ability to transfer parameters of kernels along with their structure is generally
+useful. Returning to the example from 1.1, if we are training the LKM on temperature,
+electricity consumption and solar irradiance time series then it may learn a shared
+periodic kernel with a period of 1 day. Being unable to transfer parameters would be a
+hindrance here, as all three phenomena share a periodic component to their variation.
+However, there are other cases where it would be useful to not transfer parameters, and
+where existing models would fail.
+   Suppose we have gathered time series graphing the height of pendulums of differ-
+Chapter 1. Background                                                                19
+
+
+ent lengths - all would have very different periods and amplitudes, and these may be
+uncorrelated between different pendulums, but they would all share a periodic struc-
+ture. In such a case, a human function learner would be able to make the judgement
+that the structure is periodic, because we possess internal world models that give us a
+prior expectation that pendulums are periodic[1].
+   We have now established several relevant facts about existing compositional GP
+models. The compositional GP models which currently exist and are capable of trans-
+fer learning are limited in their ability to discover shared structures between time se-
+ries - they are either able to discover only a single shared compositional kernel[21]
+or a single shared latent kernel to which other task-specific additive kernels can be
+appended[11]. They are also only able to discover specific fitted kernels with their
+attendant parameters, rather than abstract kernel structures. Neither of these is nec-
+essarily a weakness (in fact, transferring parameters is usually of great benefit), but
+we can propose cases where a human observer attempting to model a function would
+notice the commonalities in a set of time series, but no compositional transfer GP
+method would. We have also seen that incorporating an (uninformed) prior in order
+to marginalise over possible Kernels produces less overconfident, more accurate and
+more human-like predictions[14]. Together, these facts suggest a new method of com-
+positional transfer learning, one that is able to construct an informative prior over GP
+kernel structures.
+                                 Chapter 2
+
+                     Method and Results
+
+
+2.1     The Covariance Tree Learner
+
+We have developed and tested a Covariance Tree Learner (CTL) which is able to
+exploit low-level structure that recurs between different time series data sets. Theoret-
+ically there is no limit to the depth at which the shared structure can be reused and the
+kernels need not share any parameters to transfer. However, the CTL transfers structure
+only and not parameters.
+   Using a PCFG and by sampling only a few successful kernel compositions, a prior
+over all reachable kernel compositions can be created. As this prior depends only on
+the structure of a kernel composition, it is independent of any particular parameters of
+the kernels. As the prior can be generalised to the entire tree of models from only a
+few successful kernel compositions, the support of the prior ranges over all the models
+under ABCD, as with [14]. The CTL allows each time series to fit its own kernel
+composition, with an influence from the transfer learning domain that determines the
+prior probability of that kernel structure. Each data set gets its own composition fitted
+by gradient descent on the model likelihood, with the transfer-based prior being used to
+form an unnormalised posterior estimate that is normalised using metropolis-Hastings.
+
+
+2.1.1    Defining the Algorithm
+
+CTL’s transfer-learned prior over kernel structures is produced using the PCFG parse
+counts rule from [18]. By parsing a bank of successfully fitted kernels according to
+production rules, we are able to produce priors on production rule usages. These Ker-
+nels should come from time series we believe share components of variation, so that
+
+
+                                           20
+Chapter 2. Method and Results                                                         21
+
+
+the time series being evaluated form part of a domain of transfer.
+   If we were to apply probabilities to the CFG rules defined in [9] and in 1.5.1, we
+would run into the problem of ambiguity - (a+b)c could have been produced by a large
+number of different production rules; Start → a, a → a + b, b → bc, a → ac is just one
+possible rule parse - another is Start → a, a → a + b, (a + b) → (a + b)c. This means
+that which probabilities to assign to any production is ambiguous, a situation that often
+occurs with PCFGs[17]. There are ways to resolve this ambiguity by working through
+all possible parses to determine the most probable[18], but there is a simpler solution -
+introduce rules that restrict the valid parses of a string of kernels.
+   Rather than having the ambiguous nonterminal S that can stand for any sub-string
+of the entire parse, we use a family of non-terminal symbols XB, which can replace
+any string of symbols where X is the rest of the string and the rightmost element is a
+particular base kernel B in the grammar.
+
+         Start → B, XB1 → (XB1 ) + B2 , XB1 → (XB1 ) × B2 , XB → Terminal,
+
+   Where B1 and B2 are two of the base kernels (which could be identical), X is
+the non-terminal symbol that replaces everything except the rightmost symbol and
+Terminal indicates the parse has terminated. This leads to a total number of production
+rules equal to 2N(B)2 + 2N(B), so for the 3 kernels in the ABCD Grammar, we have
+24 production rules - 3 to transition from the start symbol to either RBF, Periodic or
+Linear kernels and from then on, 7 for each of the three root nodes. This also has the
+desirable property that taking any step along the tree (using the MH transition policy),
+corresponds to a particular production rule use.
+   For example a, b and c are all base kernels, the only valid parse of (a + b)c is
+Start → a, Xa → Xa + b, Xb → (Xb) × c, Xc → Terminal. However, a kernel such as
+ab + cd has no parse according to these rules, and the similar (ab + c)d is the closest
+alternative.
+   We can see that the CTL’s PCFG limits the number of parses under consideration to
+those that can be produced by unambiguous, unary trees. Kernels of the general form
+a + (bcd) + (bce) are converted to (a + b(c(d + e))). The original ABCD similarly
+restricted the kernel compositions under consideration, by converting nested brackets
+into sums of products; in other words, rejecting the former composition in favour of
+the latter[9], the opposite of CTL. Kernels of the form a + ( f cd) + (dce) would have
+no equivalent in the CTL’s PCFG, but in practice this does not affect the predictive
+power of the implementation, as shown in 2.3.
+Chapter 2. Method and Results                                                           22
+
+
+   There was a decision to be made about whether to use the simple PCFG prior em-
+ployed in [18] (Defined in equation 1.4 and 1.5) or whether to employ a more complex
+Dirichlet distribution with a variable concentration parameter[20]. Using the Dirichlet
+prior is useful as it has the variable concentration parameter, which ’puts some weight
+on each category before the data is collected’[19], and allows this weight to be ad-
+justed. However, simply summing and then normalising the counts appears to be the
+most widely accepted method for defining PCFG in natural language processing[18].
+   To resolve this decision, we use the counts-based PCFG rule to accumulate prior
+probabilities over our training data, but apply an initial pseudo-countt’, c, multiplied by
+the number of grammar rules G in order to determine how strongly we should weight
+the indifferent prior against observations.
+
+                                                                c
+                                             count(s0 → s1 ) + |G|
+                        p(s1 |s0 , G,C) =                          c                 (2.1)
+                                            ∑s0 count(s0 → s0 ) + |G|
+
+   Where s1 is a nonterminal, s0 is a successor terminal or nonterminal, and ∑s0 sums
+over every successor terminal or nonterminal that could be reached from s1 , |G| is the
+number of rules in the entire grammar and c is the prior weighting factor.
+   The factor c determines how strongly beliefs are influenced by observations in the
+prior. Setting c → 0 narrows the prior down until the support covers only those models
+that have been visited - this is an assumption that any unobserved model is impossible.
+Setting c = |G|, the number of grammar rules, is equivalent to initialising each count at
+1. Setting c → ∞ results in the probabilities of each rule use becoming uniform, with
+no information gained from counts. In practice, unless c is set to ∞, the convergence
+limit still exists - the PCFG rule probabilities will still converge to whatever they would
+otherwise converge to without the initial pseudo-count.
+
+                                                       1
+                                  p(s1 |s0 , G,C) =                                  (2.2)
+                                                      ∑s0 1
+
+   Because only counts and not parameters are saved for each parse of a kernel struc-
+ture, it does not matter how exactly the production counts are acquired as long as they
+come from a parse of a kernel structure that captures the ground-truth structure of the
+data, or was successful in prediction. We could adopt an approach like that of compu-
+tational linguistics and accumulate counts by resorting to a ’tree bank’ of appropriate
+fitted kernels from human experts, or from other ABCD implementations, as long as
+Chapter 2. Method and Results                                                           23
+
+
+they are in the correct form for CTL’s grammar.
+   Once the counts and prior probabilities for each production are established from
+some previously fitted models, the CTL can begin to work. The goal of the CTL is
+to produce a sequence of models that converges to an estimate of the global posterior
+given the counts it has supplied C and the entire Grammar of Kernels it has been
+supplied, G. We will first present the algorithm and then justify the claimed result.
+   Result: sequence seq converges to global posterior estimate p(y|x, G,C, c) as
+            tmax → ∞, k1 → kN2 , k3 → N
+                                
+
+   initialization;
+                                                         0 −>s1 )+c/|G|
+   grammar G accumulate counts p(s1 |s0 , G,C) = count(scount(s 0)
+   seq: [root]
+   t=0
+   while t ≤ tmax do
+        s ← last entry in seq;
+        n ← uni f orm(0, length(s));
+        s0 ← shorten s by reversing n productions;
+        s0 ← step-forward from s0 according to uniform random policy πc=∞ ;
+        average over k1 permutations of p-fold cross-validation for k3 values of p,
+         ≈ p(y|s0 , x) ;
+        evaluate the informed prior on s0 , p(s0 |G,C) ;
+
+                                p(y|s0 , x)p(s0 |G,C, c) |s|p(s|G, c = ∞)
+                                                                         
+                     A = min 1,                         .
+                                p(y|s, x)p(s|G,C, c) |s0 |p(s0 |G, c = ∞)
+
+
+        if uniform(0,1) ≤ A then
+            append(s0 to seq);
+        else
+            append(s to seq);
+        end
+       t ← t +1
+     end
+                      Algorithm 1: The Covariance Tree Learner
+
+2.1.2    Solving the intractable integrals
+
+The goal of the project is to develop a new method of transfer learning of abstract
+kernel structure between time series. The above algorithm, as stated in Result, will
+Chapter 2. Method and Results                                                            24
+
+
+produce a sequence of fitted models that in the limits given, when the distributions
+produced by all the models are averaged, equals the posterior prediction for the target
+values y given only the grammar G and transfer-learned prior C p(y|x, G,C). This will
+seem a bizarre claim, as it requires that we somehow marginalise over all possible
+parameters and all possible kernels. How is this possible?
+   Marginalising over all possible kernel parameters is unfeasable, but we can ap-
+proximate using predictive probabilities. As shown by Fong, if we average the (un-
+normalised) predictive probabilities from every k-fold from 1 (leave-one-out) to n-1
+(predict all but one from one data point) and from every possible random permutation
+of the data set, or ’over all training-test data partitions’[22], then the cross-validation
+score becomes independent of any specific choice of parameters, and becomes equal
+to the marginal likelihood of the data given just the choice of model - in other words,
+just the abstract kernel structure and not a specific fitted kernel. Although it would be
+hugely cost-ineffective to perform this operation even for small time series, consider-
+ing the substantial cost of fitting any GP model, the limit does exist.
+
+                                 (n)
+                             n
+                               1 p 1 p     (test=t) (train=t)
+          log(p(y|s, x)) = ∑ n ∑ ∑ log p(y j      |y1:n−p , s, x, θt,p )             (2.3)
+                                     p
+                           p=1 p t=1 j=1
+
+
+   In this equation (taken from Fong[22]), we see that to approximate the true marginal
+likelihood of a model given a structure s, we perform a triple sum over the predictive
+likelihoods for all points j in a particular p-fold cross-validation with training and test
+data given by split t, for each training-test split permutation t for every possible size of
+fold p from 1 to n, fitting models with parameters θ to each split for each fold; from
+[22].
+   In the realistic case where we simply perform a single case of p-fold cross valida-
+tion for a single low p, a very rough estimator of the true marginal log likelihood is
+losscv p × (p/N).
+   This important result is not sufficient on its own to allow the sequence above to
+converge to the true posterior of y given the grammar G and counts C, with support
+over the entire tree of models p(y|x, G,C). Even if the cross-validation score is taken to
+be the true marginal likelihood, and the prior is useful (if C grows large enough while
+still containing parses of relevantly similar time series), it has not been normalised yet
+because we cannot marginalise over all possible kernel structures.
+Chapter 2. Method and Results                                                            25
+
+
+2.1.3     Metropolis-Hastings
+
+Here we are on more established ground. Since machine learning begun as a field
+there have been ways to approximate posteriors that cannot be explicitly calculated.
+Monte Carlo methods, which involve random sampling to approximate calculations,
+are a common solution[15]. In the case of CTL, we have several options. Janz and
+Goodman’s probabilistic structure discovery methods both had to apply Monte Carlo
+methods to approximately normalise a posterior while traversing a tree structure. Janz
+was working in the same domain as CTL (though with uninformed priors), attempt-
+ing to marginalise over the parameters and possible kernel structures in the space of
+GP kernels, and used Hamiltonian Monte Carlo, while Goodman used the simpler
+metropolis-Hastings algorithm[14][17].
+    Following the example of Goodman et al, we use the simpler Metropolis-Hastings
+algorithm, which only requires a transition function (confusingly, sometimes this is
+also called a ’kernel’) separate from the model scoring rule to converge on the posterior
+estimate [20]. This transition function serves to explore the space of models randomly,
+so must be ergodic (the probability of visiting any structure must approach 1 as time
+goes to infinity).
+    Metropolis-Hastings works to estimate any parameter as long as we can obtain the
+value of something directly proportional to it[15]. In this case, the un-normalised pos-
+terior can be used to estimate the normalised posterior if we generate a Markov chain
+(sequence of moves in the space) with a random policy but an acceptance probability
+that favours models according to their unnormalized posteriors. The acceptance prob-
+ability A is calculated to favour the better model out of the current best and proposed
+models.
+    A = min(1, parameter ratio(s,s’) . proposal ratio(s’,s)) =
+                          p(y|s0 , x)p(s0 |G,C, c) |s|p(s|G, c = ∞)
+                                                                   
+                 min 1,                           .
+                          p(y|s, x)p(s|G,C, c) |s0 |p(s0 |G, c = ∞)
+
+
+    This ’proposal’ must be a probability distribution that assigns probabilities of reach-
+ing any given terminal from any other given terminal, along with a stochastic proposal
+policy that actually has those probabilities of reaching a given terminal from another
+given terminal.
+    In CTL, the simplest possible proposal function is one that assigns equal probabili-
+ties to all productions available at any time (including the transition to terminal, if that
+production is available) - the uniform random policy given by setting c to ∞.
+Chapter 2. Method and Results                                                             26
+
+
+   What about the proposal policy? The CTL applies the policy for traversing trees
+from [17] to the tree of compostional GP models - reverse a uniform random number
+of productions from 0 to the length of the structure, then step-forward, with the prob-
+ability of applying a given production rule (including the transition to terminal) given
+by the uninformed prior. Then, the probability of reaching any given structure from
+any other structure is equal to the inverse of the ratio of their lengths (to account for the
+’step back’ step in the policy), multiplied by the ratio of their priors on the uninformed
+policy.
+   With the acceptance probability given by A, which depends on both the parameters
+of the fitted models (the transfer-learned prior and approximate marginal likelihood)
+and on the separation between the models (given by the proposal probabilities), the
+Markov chain can then proceed until it converges after a sufficient number of time-
+steps.
+
+
+
+2.2       Experiments
+
+The task of the experimental aspect of this project is to test the proposed algorithm
+and see if it is possible to produce this posterior given a counts-based transfer-learned
+prior, and if the posterior is accurate. This proceeds in several stages.
+   First, we must implement and test the baseline method - ABCD. While ABCD
+implementations already exist (the original partial version ABCD(2013) and the report-
+producing Autostat), the state of the art in terms of efficiently fitting GP models has
+moved on considerably since 2014 and the original code is not fit for purpose and too
+slow to be rapidly rerun the many hundreds or thousands of times needed to generate
+a Markov chain.
+   This ABCD re-implementation must be compared as closely as possible to the
+initial ABCD, as it will serve as the main baseline method to compare to CTL. For
+this purpose, we must use the same time series data sets and model scoring rules as
+Duvenaud[9]. We must also test this ABCD’s ability to recover Kernels from synthetic
+data, comparing it to the published and known abilities of ABCD and the automatic
+statistician. Once the ABCD has been re-implemented we must choose a suitable real
+data set for the CTL along with a synthetic data set and generate the counts-based
+priors on the data from the initial ABCD.
+   Finally, the CTL itself, based on metropolis-Hastings, must be implemented and
+tested on these data sets using the counts-based prior already produced. In order to
+Chapter 2. Method and Results                                                          27
+
+
+analyse its convergence behaviour, CTL must be compared to another method that
+generates a Markov chain. For this purpose, wiping the transfer-based prior from CTL
+and rerunning it with an uninformed prior will serve as a comparable baseline.
+
+
+
+2.3     ABCD Implementation - CTL02
+
+Instead of reusing any of the previous ABCD implementations, we produced our own
+implementation to serve both as a baseline and a source of successfully fitted kernel
+structures. This implementation can be found on the public repo CTL 1 , but for the
+project to proceed further it must be tested against the original ABCD implementation
+to ensure that it is at least as capable.
+    There are various differences in the details of the implementation - CTL02 (like
+later ABCD implementations[13]) uses only the Linear, Periodic and RBF kernels and
+eschews the rational-quadratic kernel - this limits the number of models under consid-
+eration and helps ensure interpretability, since RQ kernels have a less clear mearning -
+the same decision was made when designing Autostat[13]. CTL02 also uses a differ-
+ent optimiser to actually fit the chosen Kernel and draw predictions from it- GPy. GPy
+is a commonly used Gaussian process fitting package for python that accommodates
+a wide range of Kernels and is adept at finding global minima in a function by using
+multiple random restarts, but the original ABCD implementation (ABCD(2013)) used
+MATLAB’s GMPL. As the optimiser is the only implementation decision that signifi-
+cantly affects the quality (as opposed to the speed) of the final results, the decision to
+use GPy as an optimiser is discussed in Appendix B.
+    Additionally, and unlike ABCD, CTL02 is capable of scoring models according
+to multiple different loss functions. While the internal GPy optimiser always fits the
+model to minimise negative log likelihood, CTL02 is able to evaluate models accord-
+ing to k1 permutations of p-fold cross validation, predictive probability on a single
+validation set, BIC or simple training loss. Many of these modes are necessary for im-
+proving the accuracy of the greedy search, or for later use in the Metropolis-hastings
+search. Using a held-out validation set turned out to be more accurate than the BIC
+scores used in ABCD(2013) in several of the cases discussed in 2.4.
+   1 https://github.com/SammyDMartin/CTL
+Chapter 2. Method and Results                                                           28
+
+
+2.3.1     Evaluating CTL02
+
+In order to guarantee a direct comparison, we found the .mat files for the time se-
+ries used in the original ABCD implementation 2 and the Kernels that were fitted to
+those time series[9]. As BIC scores for these time series are not available for the
+original ABCD implementation - ABCD(2013) and we fitted these Kernels ourselves,
+under test conditions as similar as possible to the original paper. 15 random restarts
+were applied to ensure the global minimum was approached, and the BIC scores were
+recorded.
+   Then, the CTL’s own greedy kernel searcher CTL02, was run on the same data
+using the same scoring rule - minimising BIC scores given the entire data set. The
+only search hyperparameter - number of random restarts - was set at 15, and the depth
+limit was set at 10 (ensuring that it would not be an issue). In each case, the search
+terminated on a kernel structure of length 5 or below.
+   On this direct comparison, CTL02 was noticeably superior (fitted a lower BIC score
+given identical fitting code, identical fitting hyper-parameters and identical initialisa-
+tions) compared to the original ABCD(2013) on 2/3 of the time series. Although there
+are similarities in the fitted kernels (particularly the Solar data sets), in no cases were
+the models identical - this is due to differences in the optimiser (matlab GPML instead
+of GPy) and differences in the available kernels (with vs without a RQ kernel). In
+the case where ABCD(2013) was superior, that may be because it employed a double-
+product kernel to more compactly describe the data - this structure is unreachable to
+CTL02.
+   The initial mat files used by ABCD(2013) are normalised between x = -1 and +1
+versions of 3 of the data sets described in the Autostat paper - Airline Usage, Global
+Solar Irradiance and Mauna Loa temperature data sets[9].
+   2 https://github.com/jamesrobertlloyd/gp-structure-search/
+Chapter 2. Method and Results                                                      29
+
+
+2.3.2     Structure Recovery
+
+
+                                 CTL02 (BIC search, 100%)
+                                     Structure                           BIC
+   Airline     (RBF + PERIODIC)PERIODIC + RBF + PERIODIC -203.7
+    Solar      RBF + RBF                                               285.8
+ Mauna Loa     (RBF + PERIODIC + RBF)LIN                               -2619.4
+                                   ABCD(2013)[9], 100%
+   Airline     ((PERIODIC + RQ)LIN + LIN)RBF                           -194.7
+    Solar      (RBF + RBF)PERIODIC                                     294.5
+ Mauna Loa     (RBF + RBF)(PERIODIC + RQ)LIN                           -2740.6
+
+
+2.3.2.1   Example Plots
+
+If we compare the actual fitted models to those in Duvenaud[9], we see that despite
+their differing structures their predictive plots are almost indistinguishable. We can
+conclude that CTL02’s greedy best-first search minimising BIC is at least comparable
+to ABCD(2013).
+
+
+
+
+                 ((a)) Airline                             ((b)) Mauna Loa
+
+
+
+
+                 ((c)) Solar
+
+Figure 2.1: Plots of the normalised ABCD(2013) data sets fitted by CTL02 in full
+dataset-BIC mode
+Chapter 2. Method and Results                                                            30
+
+
+2.3.3       Prediction
+
+Comparing ABCD(2013)’s predictive accuracy against that of CTL02 is necessarily
+unfair; as the only fitted kernel structures for ABCD(2013) available in published pa-
+pers are fitted to the entire time series. Fitting that structure to the first 80% of a time
+series and validating, constitute training the structure on the test set. By contrast, the
+kernel structures produced by this run of CTL02 come from a greedy search trained on
+only the first 80% of the time series (which is why they differ from the structures given
+above), with utility scores derived from the penultimate 10% of the time series (i.e. a
+validation set).
+   Despite this disadvantage, CTL02 had a lower test set error (mean square error on
+the final 10% of the time series) than ABCD(2013) on 2/3 of the models. CTL02 failed
+(again) on the Mauna Loa data set, but unlike the original case the difference in pre-
+dictive loss is significant - this is because the 2nd-level prediction (RBF+PERIODIC)
+did not produce an improvement in validation loss, despite a hugely improved training
+loss (and a successful discovery of the inner periodic function) due to its overconfident
+fit to the data. This is a problem with baseline ABCD that was noted by [14].
+
+                                        CTL02 (Validation loss, 80%)
+                            Structure                  Validation Loss Average MSE (Test)
+   Airline     ((RBF + RBF + PERIODIC)RBF)LIN              -8.441          3.13×10−3
+    Solar           PERIODIC + PERIODIC                   60.947              0.038
+ Mauna Loa                    RBF                         -14.624          1.76×10−3
+                                           ABCD(2013)[9] (80%)
+   Airline      ((PERIODIC + RQ)LIN + LIN)RBF              -7.253          3.93 × 10−3
+    Solar           (RBF + RBF)PERIODIC                   70.850              0.042
+ Mauna Loa      (RBF + RBF)(PERIODIC + RQ)LIN             -64.198          5.82×10−4
+
+
+   We can conclude that CTL02 is a valid implementation of ABCD, and that both
+its direct structure discovery and its predictive accuracy are comparable to the ABCD
+implementation given in [9], when set for 15 random restarts.
+
+
+
+2.4     The Metropolis-Hastings Searcher
+
+In order to test the CTL algorithm, each time series must initialise prior probabilities
+over all productions. As described in algorithm 1, there is a pseudo-count hyper-
+Chapter 2. Method and Results                                                          31
+
+
+parameter, c, which determines how strongly the prior will weight its unbiased initial-
+isation against the counts from parses of successful time series.
+   As the goal is compositional transfer of structure, the intended testing environment
+is a set of time series sharing the same structure but which are dissimilar in every other
+way.
+   Given a particular set of training data; for example, 10 time series sharing a com-
+mon structure, the most efficient way to make use of the CTL algorithm (assuming we
+have fitted kernel structures for each from ABCD), is to parse the structures for the 9
+other time series and use those to generate the counts that produce a time-series specific
+prior of the tenth time series, for each of the ten time series. Leaving out the produc-
+tions from the time series being evaluated avoids the unjustified step of conditioning a
+model on itself.
+   The prior probability of any kernel structure is given by the multiplicative sum of
+the PCFG probabilities of its unique parse, as described by equation 2.1 and 1.9, and
+in this environment with 3 base kernels there are 24 possible production rules that can
+be applied.
+   Implementing the CTL algorithm as described in Algorithm 1 was relatively easy
+once the initial CTL implementation had been completed; the key capabilities, of au-
+tomatically fitting any compositional kernel and scoring it according to an arbitrary
+cross-validation, were already implemented. CTL03C, which automatically parses a
+series of kernel structures to produce production usage counts was first produced. Then
+CTL04, which performs metropolis-Hastings sweeps of Algorithm 1 over time series
+in parallel, using leave-one-out counts-based priors was implemented using the same
+base code as CTL02, with an adjustable number of random restarts for each GP opti-
+misation, and adjustable number and size of cross-validation folds.
+   Since the sequence of metropolis-Hastings fits should converge to the global poste-
+rior, the mode of the MH sequence constitutes a maximum a posteriori (MAP) estimate
+of the model’s structure, and the averaged distributions over all the fitted models should
+converge to the posterior distribution given the grammar and counts. This claim is what
+must be tested to test the CTL algorithm and the prior it is using.
+   If we draw samples from Kernels with a known structure and evaluate them, the
+mode of the MH sequence after convergence should be the ground truth structure.
+Chapter 2. Method and Results                                                           32
+
+
+2.4.1     Structure Recovery
+
+In order for the experiment to be valid, it is not enough to simply compare the suc-
+cess rate (fraction of assessed models with the correct structure) of the CTL02 greedy
+best-first search to that of the Metropolis-Hastings search. Metropolis Hastings is
+guaranteed to converge to the global posterior given infinite time, while the results
+of greedy search could be almost arbitrarily bad in practice[15]. Therefore, we must
+take as baselines for the structure recovery test both the initial greedy search and a
+Metropolis-Hastings search run for an identical number of steps and with an identical
+optimisation parameters (number of CV folds, number of random restarts), but without
+the advantage of the transfer-learned prior. This second MH search should eventually
+converge to its own global posterior, but that will be the posterior p(y|G, c = ∞), given
+the uninformed posterior. This is easy to accomplish. As outlined in 2.1.1, we can set
+the pseudocount c to infinity, and force the prior to be uniform over all productions.
+The prior then becomes an uninformed neutral Dirichlet prior[19], and so has a similar
+’fixed rule probabilities’ to the prior used in ’Structure Discovery’[14].
+
+
+2.4.1.1   Linear Structure Recovery
+
+To initially test the structure recovery abilities of CTL, we begin with a simple but
+nontrivial set of time series. We generated a set of 7 linear function draws consisting
+of 240 points with uniform random gradients in [−1, 1] and intercepts in the range
+[−0.5, 0.5], and a constant uniform noise amplitude of 0.03, along with 4 significantly
+higher noise linear functions with 24 points, gradients drawn along the same intervals
+and a noise amplitude of 0.2.
+   The final 16.67% of these functions were held back in separate .mat files as a final
+test set to assess the predictive accuracy of the fitted models; we will return to these in
+the next section.
+   These time series were first fitted by CTL02 performing a greedy best-first search
+seeking to minimise validation-set loss on the last 20% of the (shortened) time series,
+with 15 random restarts to ensure the initial model fits were high quality. 15 is the
+number of random restarts that were used to test CTL02 against the original ABCD,
+and so it should ensure that CTL02 performs as a competitive baseline.
+   The kernel structures from each fitted model were parsed by CTL03 to produce
+production rule usage counts. The rule usage counts for the other ten time series were
+summed for each time series and used to form the prior, with c = 1e-6. Setting the
+Chapter 2. Method and Results                                                                       33
+
+
+prior pseudocount c to 1e-6 ensures a strong bias towards using the transfer-learned
+knowledge and uniformity, i.e. any model which has been fitted already should have a
+large prior probability. In this domain, where the underlying generating functions are
+all linear, this is appropriate.
+    Finally, the CTL04 was run on 11 time series with the task-specific PCFG prob-
+abilities loaded in for each one and c set to 10−6 and +∞ for each, for a total of 22
+simultaneous metropolis-Hastings searches. These were run on a google cloud com-
+pute server. The depth of the metropolis-Hastings search was limited to 4 (so no more
+than 4 rule usages are allowed) and no random restarts were applied. The marginal
+likelihood was approximated by the upscaled 3-fold cross validation, pCVp × (p/N), as
+described in the previous section.
+    While both the low number of folds used and the lack of random restarts of these
+reduce the chance of an accurate result, they were necessary to ensure convergence in
+a reasonable time, as the low depth limit ensures the entire tree of models up to depth ¡
+4 (no further than (((A+B)C)D)) can be visited enough times to ensure convergence3 .
+    The results of a 1/0 loss function applied to each of the 11 time series is summarised
+below; what fraction of the 11 time series converged to a linear model, along with the
+mean and standard deviation of the fraction of models in each of the 11 markov chains
+that were linear4
+
+                                   CTL02        C = 10−6            C=∞
+ fraction (MAP = Linear)             0.73          1.00              0.73
+ fraction (model = Linear)           N/A       0.88±0.16        0.28 ± 0.10
+
+
+     In this case, the initial ABCD search failed to discover the Linear structure on 3
+of the time series, as did the uninformed metropolis-Hastings search even after 11,000
+steps, while the strongly biased metropolis-Hastings discovered the Linear structure in
+all cases. This is successful transfer learning of the structure from the first 8 to the
+remaining 3 time series, via leave-one-out use of the CTL algorithm. To illustrate that
+this result does represent convergence, consider the space of models under considera-
+tion. There are 3 ∗ 63 = 648 models under consideration, so after 11,000 steps on the
+(ergodic) uniform random policy, convergence is likely.
+    Additionally, we can see convergence behaviour in this graph of the mean number
+   3 The depth limit was incorporated into the proposal policy transition probabilities
+   4 the standard deviations are produced by treating the final fractions from all 11 models as samples.
+
+The standard deviations displayed on the graphs are standard deviations of the mean number of models.
+Chapter 2. Method and Results                                                         34
+
+
+of models in the Markov chain that are linear, averaged over all 11 time series for each
+step in the parallel Markov chains. The fraction approaches a constant value in both
+cases by the time the length of the sequence S reaches 11,000, but the proportion is far
+lower in the uninformed case, because the posterior probability of linear models given
+the uninformed prior is lower. Even though the MAP estimates in the uninformed case
+were correct (Linear) models on 8 out of the 11 cases, the actual posterior distribution
+did not strongly favour linear models - on average, only 28% of models in the chains
+were linear, indicating the overall posterior distribution was much less accurate than
+the MAP estimate suggested, in the uninformed case.
+
+
+
+
+Figure 2.2: Mean Fraction of models with the correct Linear structure in each MH se-
+quence (coloured regions represent 2 standard deviations of the mean fraction)
+
+
+   Return to the conditions that defined transfer learning in 1.2.1. The CTL04, when
+given transfer learned data, has a higher slope and a higher asymptote than the unin-
+formed case, and also performed better than the initial baseline model.
+
+
+2.4.1.2   Compositional Recovery
+
+To assess the ability of the CTL to transfer learn structural components of data, it must
+be supplied with time series that are significantly different from each other but share
+components. For this purpose, we produced two sets of synthetic data - 8 draws from
+the posteriors of RBF kernels with N = 50 and 8 draws from the posteriors of RBF
++ Periodic Kernels with N = 300, all with uniform random length-scales/periods and
+variance = 5.
+   Since the log(prior) generally does not drop below -10, even for extremely low
+values of c and extremely one-sided production usages, the marginal likelihood of the
+Chapter 2. Method and Results                                                                35
+
+
+data will often overwhelm any effect from the prior if there are a large number of points
+N - for some of these time series, summed marginal likelihoods on the order of -1000
+are common. This is as we should expect - if the sample size is large, then any kind of
+prior, no matter how informative, will be less useful. For this reason, the focus of this
+experiment is on the RBF kernels’ behaviour in subsequent fits (as those draws consist
+of fewer data points) but the results for the RBF + Periodic kernels are included for
+completeness. The search parameters were the same as those in the linear case - 3-
+folds of cross-validation and no random restarts. For this run, CTL02 minimising BIC
+scores was more accurate (recovered more structure) than minimising validation loss,
+so parses of those fitted structures were used.
+
+
+                                       CTL02 - BIC CTL04: C = 10−6     CTL04: C = infinity
+                                                         RBF Kernels
+          fraction (MAP = RBF)             1.0           0.63                    0.0
+          fraction (model = RBF)          N/A         0.59 ± 0.38            0.01 ± 0.02
+                                                    Periodic + RBF Kernels
+   fraction (MAP = Periodic + RBF)        0.63            0.0                    0.0
+   fraction (model = Periodic + RBF)      N/A             0.0                    0.0
+
+
+   0.59 ± 0.38 of the models in all the Markov chains produced from RBF time series
+were RBF models; significantly more accurate than the MH baseline, which uniformly
+failed to recover the structure of either model, but inferior to CTL02’s greedy search
+directed to minimise BIC scores. Both the informed and uninformed models uniformly
+failed to recover the structure of Periodic + RBF kernels.
+
+
+2.4.1.3    Varying Hyperparameters
+
+In order to further evaluate the assumptions behind the CTL algorithm, we should
+vary its hyperparameters to see if the behaviour is as we expect. The pseudocount c
+determines how much prior weight is concentrated on observed structures; lowering c
+should concentrate more prior and posterior weight on already observed structures, so
+should increase the accuracy of the posterior in the case where the models are uniform
+- holding everything else constant, we should expect a higher fraction of the models to
+converge on the true posterior for lower c.
+   Additionally, we should expect the transfer to be improved (higher asymptote) by
+adding more parses from any source which shares components with the time series
+Chapter 2. Method and Results                                                        36
+
+
+under consideration. So, adding in parses of RBF + Periodic samples should improve
+accuracy on structure recovery of RBF kernels.
+
+
+
+
+Figure 2.3: Mean Fraction of models with the correct RBF structure in each MH se-
+quence (coloured regions represent 2 standard deviations of the mean fraction) for 2
+sets of parse sources of counts and 2 values of c
+
+
+   The results of running the MH sequence for 2 different values of c and 2 different
+parse sources of counts are summarised above. In one case, the remaining 7 draws from
+RBF Kernels (leaving out the RBF kernel being fitted) and 8 draws from RBF+Periodic
+kernels were used to generate counts and the prior for each Kernel (RBF, PBF + Peri-
+odic). In the other case, only draws from the other 7 RBF kernels were used (RBF).
+   It is clear that lowering the value of c improves the accuracy of the fit - both the
+10−9 cases were superior to the 10−6 cases, and one of the RBF cases converged to a
+correct fraction of 1 almost immediately (equal performance to the baseline model).
+   There was no clear pattern to the use of a wider or narrow domain of time series - in
+both the narrow and wide domain of time series to parse structures, the CTL was able to
+discover the structure of the RBF kernel in a significantly greater number of cases than
+the uninformed MH search, which uniformly failed. This suggests that widening the
+Chapter 2. Method and Results                                                                            37
+
+
+domain of transfer for CTL to include structures which share components (RBF along
+with RBF + Periodic Kernels) does not negatively impact the accuracy of structure
+recovery.
+
+                                    Baselines      RBF, RBF + PERIODIC                     RBF
+                              BIC        c=∞        c = 10−6      c = 10−9      c = 10−6         c = 10−9
+    fraction (MAP = RBF)      1.0         0.0         0.63          0.88           0.38            1.0
+   fraction (model = RBF) N/A 0.01 ± 0.02          0.59 ± 0.38 0.82 ± 0.32     0.37 ± 0.48 1.00 ±0.03
+
+
+    All the RBF recovery tests with any settings of the parameters were either as good
+as the BIC-optimising ABCD baseline (which correctly fitted RBF in all cases), or
+worse, but all were better than the uninformed MH (which uniformly failed)5 .
+    We can conclude that there is good evidence that CTL is able to use a purely struc-
+tural prior biased towards Linear structures to improve the accuracy of structure recov-
+ery in noisy linear data, over and above its baseline and source of parsed time series. In
+the case of compositional transfer, the picture is less clear. It appears that the transfer
+learned prior does increase the accuracy of structure recovery, in inverse proportion to
+the value of c, and that transfer learning is still possible in a case where the time series
+involved only share components. It is ambiguous whether adding the extra 8 RBF +
+Periodic kernels improved accuracy on the first 8 RBF Kernels, but it did not reduce
+accuracy.
+
+
+2.4.2     Prediction
+
+The natural next question to ask, following the methods we used to assess the base-
+line models, is whether the structures produced by the Metropolis-Hastings searches
+have improved predictive accuracy on genuinely held-out test data. For this purpose,
+we held back the last 16.67% of the Synthetic data used for structure recovery. The
+distributions in the Markov chain represent the posterior on the structures given the
+grammar as a whole - ideally, we would employ model averaging techniques to ap-
+proximate draws from this global posterior by sampling values from the various kernel
+structures, but in practice the successfully converged models have a strong focus on a
+single model.
+    To form predictions from the MH sequences, CTL05 was implemented. This very
+simply extracts the modal model for a given Markov chain for the informed and unin-
+   5 The baseline c = ∞ case was also re-run multiple times in order to confirm convergence, and in all
+
+cases, the fraction of correct models was below 0.03. Since the results were all nearly identical, they are
+not included for space
+Chapter 2. Method and Results                                                          38
+
+
+   Mean of Mean Test Loss            Linear            RBF
+             c = 10−6            −2.52 ± 1.08     −3.35 ± 1.04
+              c=∞                −2.47 ± 1.04     −3.19 ± 0.80
+             CTL02               −2.43 ± 1.19     −3.32 ± 1.02
+
+
+
+formed case, and fits those models to their corresponding time series with no random
+restarts (to replicate the conditions in the Markov chain), and evaluates their predictive
+log likelihood on the held-out test set. These were run only once, to avoid any possibil-
+ity of overfitting. The mean of the average test set losses for each of the 11 linear and
+8 RBF Markov chains are reported below, along with the mean and standard deviation
+of the difference in average test set losses. The particular MH sequences used for test
+set prediction were taken from the MH sequences in 2.4.1.2 (for the RBF data) and
+2.4.1.1 (for the Linear data).
+   We also present the mean and standard deviation for differences in mean test set
+loss between models fitted to the same time series - this ensures a like-for-like com-
+parison between each of the 3 methods of fitting kernel structures. We see that in all
+cases the informed search had a lower test loss than the baseline methods, although
+this difference is slight and not necessarily meaningful.
+
+   Mean Difference in Mean Test Loss             Linear            RBF
+             (c = 10−6 ) − (c =∞)             −0.05 ± 0.11 −0.16 ± 0.50
+            (c = 10−6 ) − (CT L02)            −0.09 ± 0.30 −0.03 ± 0.08
+
+
+
+2.5     Conclusions
+
+There is good evidence that the CTL performs better than baseline models in specific
+situations where we would expect priors to have more of an influence on the final result.
+We have not tested whether CTL also performs better than competitor compositional
+transfer learning methods, such as R-ABCD or LKM, but since all of the synthetic
+data used in CTL has randomly sampled parameters, there should not be a shared
+kernel between any of the time series in the samples that either method could learn.
+   If we have a set of time series that is highly uniform in structure (such as all Linear
+or RBF), with a low value of c, with uncorrelated parameters and samples noisy and
+sparse enough that maximum likelihood estimation tends to make mistakes (and the
+Chapter 2. Method and Results                                                          39
+
+
+value of log(prior) starts to approach that of the log(likelihood)) then CTL works better
+than the ABCD baseline CTL02 at structure recovery.
+   This example plot illustrates qualitatively one such sparse, noisy, uniform case (N
+= 24) that led to CTL04 having significantly better structure recovery fractions and
+a noticeably lower (though still by less than 1 standard deviation) mean test loss on
+Linear data. In this case, the sparse linear data was fitted with an incorrect Periodic
+kernel that still minimised validation set loss. In the final CTL sequence, this model
+had too low a prior probability and was rejected in favour of the (lower likelihood)
+correct Linear model.
+
+
+
+
+    ((a)) ABCD Maximum Likelihood estimate                    ((b)) CTL MAP Estimate
+
+Figure 2.4: Plots of the optimal models produced by CTL02 and CTL04 for the same
+linear time series. Black is training data and red is test.
+
+
+   We see that the lower noise, more numerous, more complex RBF + Periodic draws
+were not recovered by CTL04, but the simple, noisy, uniform and sparse Linear data
+was successfully recovered. In all cases except the RBF + Periodic data, the CTL
+performed significantly better (had a higher success rate of structure recovery) than a
+Markov chain produced by an uninformed prior. We have seen further, inconclusive
+evidence that these structure recovery improvements represent genuine improvements
+in predictive accuracy because in all 4 cases the mean difference in mean test log
+predictive probability between CTL04 and the baselines was negative, though only by
+half a standard deviation at most. The key novel feature of the CTL as a method of
+GP compositional transfer, that it can transfer structure without parameters to produce
+improvement, has been shown in the Linear case, and its ability to transfer (but not
+to produce improvement over and above its source of counts parses) has been shown
+for the RBF case. CTL’s purported ability to transfer structure at any level between
+arbitrarily complex kernels has also not been demonstrated.
+   Given more time, there are many ways to improve this implementation of the CTL
+Chapter 2. Method and Results                                                             40
+
+
+algorithm. The most simple thing to try, if enough compute is available, would be im-
+proving the marginal likelihood approximation - more than 3 folds of cross-validation
+and more than 1 permutation, as well as more random restarts would help with improv-
+ing the likelihood estimates of complex structures.
+    The most obvious next step would be to recognise that, since CTL can parse
+any successfully fitted Kernel, we can perform multiple, parallel metropolis-Hastings
+sweeps, taking the counts from the modal models from the other n-1 time series and
+re-running the metropolis-Hastings on each of the n time series repeatedly until con-
+vergence. Given enough sweeps, this could accumulate enough counts from successful
+models to produce convergence on more complex kernels where the performed tests
+failed.
+    Using the techniques of sampling and model averaging outlined in [14], we could
+modify CTL05 to perform genuine draws from the posterior distribution, rather than
+simply making predictions based on the MAP model. This could potentially model
+functions that could not be captured by any single compositional kernel.
+    The nature of CTL offers an interesting opportunity for model checking against
+distributional shift. The prior has support over the entire tree of models; because of the
+explorative initialisation of counts every possible kernel structure has nonzero proba-
+bility. But in practice the counts will come from time series related to (sharing compo-
+nents or the entire structure with) the time series under consideration and so in practice
+the prior represents an inductive bias towards models with a similar structure to the
+time series being fitted. If the most successful model at the end of the sequence has
+a low prior but high likelihood, this is a sign that, even if the model fit seems strong,
+either the fit is not capturing the structural ground truth (because the structure has a
+low prior) or the time series under consideration is outside of the domain of transfer
+(so the low prior is not meaningful in this case). In either case, a final fitted model with
+a low prior is a sign that the model has drifted outside of its training distribution and
+cannot be trusted. Amodei et al argue that a model being able to detect when data has
+drifted out of its own training distribution is essential in safety-critical situations [23].
+    Finally, a more complex PCFG prior would better help capture the long-range de-
+pendencies in some kernels; if we used a prior with a more flexible number of produc-
+tion rules, and employed PCFG resolution algorithms[18] to determine priors, or even
+a Dirichlet process prior that could ’learn-to-learn’ entirely new kernel PCFG rules,
+the flexibility and accuracy of the CTL may be improved further.
+                           Bibliography
+
+[1] B. M. Lake, T. D. Ullman, J. B. Tenenbaum, and S. J. Gershman, “Building
+    machines that learn and think like people,” Behavioral and Brain Sciences 40
+    (2017) , arXiv:1604.00289.
+
+[2] T. J. O’Donnell, “Productivity and Reuse In Language,” Productivity and Reuse
+    In Language no. February 2019, (2016) 1–28.
+
+[3] G. Pezzulo, F. Rigoli, and K. J. Friston, “Hierarchical Active Inference: A
+    Theory of Motivated Control,” Trends in Cognitive Sciences 22 no. 4, (2018)
+    294–306. http://dx.doi.org/10.1016/j.tics.2018.01.009.
+
+[4] A. G. Wilson, C. Dann, C. G. Lucas, and E. P. Xing, “The Human Kernel,”
+    arXiv:1510.07389. http://arxiv.org/abs/1510.07389.
+
+[5] E. Schulz, J. B. Tenenbaum, D. K. Duvenaud, M. Speekenbrink, and S. J.
+    Gershman, “Probing the Compositionality of Intuitive Functions,” Nips no. c,
+    (2016) 3729–3737.
+
+[6] R. M. M. M. . A. S. E. Soria, J. Martin, “Transfer learning,” Handbook of
+    Research on Machine Learning Applications (2009) .
+
+[7] C. E. Rasmussen and C. K. I. Williams, Rasmussen and Williams - Gaussian
+    Processes for Machine Learning, vol. 11. 2006. arXiv:026218253X.
+
+[8] D. K. Duvenaud, “Automatic Model Construction with Gaussian Processes,”.
+    https://www.cs.toronto.edu/ duvenaud/thesis.pdf.
+
+[9] D. Duvenaud, J. R. Lloyd, R. Grosse, J. B. Tenenbaum, and Z. Ghahramani,
+    “Structure Discovery in Nonparametric Regression through Compositional
+    Kernel Search,” arXiv:1302.4922. http://arxiv.org/abs/1302.4922.
+
+
+
+                                        41
+Bibliography                                                                           42
+
+
+[10] H. Kim and Y. W. Teh, “Scaling up the Automatic Statistician: Scalable
+     Structure Discovery using Gaussian Processes,” arXiv:1706.02524.
+     http://arxiv.org/abs/1706.02524.
+
+[11] A. Tong and J. Choi, “Discovering Latent Covariance Structures for Explaining
+     Multiple Time Series,” arXiv:1703.09528. http://arxiv.org/abs/1703.09528.
+
+[12] A. G. Wilson, “Covariance Kernels for Fast Automatic Pattern Discovery and
+     Extrapolation with Gaussian Processes,” thesis, U. of Cambridge no. January,
+     (2014) 226. https://www.cs.cmu.edu/ andrewgw/andrewgwthesis.pdf.
+
+[13] J. R. Lloyd, D. Duvenaud, R. Grosse, J. B. Tenenbaum, and Z. Ghahramani,
+     “Automatic Construction and Natural-Language Description of Nonparametric
+     Regression Models,” arXiv:1402.4304. http://arxiv.org/abs/1402.4304.
+
+[14] D. Janz, B. Paige, T. Rainforth, J.-W. van de Meent, and F. Wood, “Probabilistic
+     structure discovery in time series data,” arXiv:1611.06863.
+     http://arxiv.org/abs/1611.06863.
+
+[15] S. Russell and P. Norvig, Artificial Intelligence: A Modern Approach. Prentice
+     Hall Press, Upper Saddle River, NJ, USA, 3rd ed., 2009.
+
+[16] A. Hjek, “Interpretations of probability,” in The Stanford Encyclopedia of
+     Philosophy, E. N. Zalta, ed. Metaphysics Research Lab, Stanford University,
+     winter 2012 ed., 2012.
+
+[17] N. A. Goodman, J. B. Tenenbaum, J. Feldman, and T. L. Griffiths, “A rational
+     analysis of rule-based concept learning,” Cognitive Science 32 no. 1, (2008)
+     108–154.
+
+[18] D. Jurafsky and J. H. Martin, Speech and language processing: an introduction
+     to natural language processing, computational linguistics, and speech
+     recognition, 2nd Edition. Prentice Hall series in artificial intelligence. Prentice
+     Hall, Pearson Education International, 2009.
+     http://www.worldcat.org/oclc/315913020.
+
+[19] M. Sklar, “Fast MLE Computation for the Dirichlet Multinomial,”
+     arXiv:1405.0099. http://arxiv.org/abs/1405.0099.
+Bibliography                                                                        43
+
+
+[20] N. D. Goodman, T. L. Griffiths, J. Feldman, and J. B. Tenenbaum, “A Rational
+     Analysis of Rule-Based Concept Learning,” Proceedings of the Twenty-Ninth
+     Annual Conference of the Cognitive Science Society (2007) .
+
+[21] Y. Hwang, A. Tong, and J. Choi, “The Automatic Statistician: A Relational
+     Perspective,” arXiv:1511.08343. http://arxiv.org/abs/1511.08343.
+
+[22] E. Fong and C. Holmes, “On the marginal likelihood and cross-validation,”
+     arXiv:1905.08737. http://arxiv.org/abs/1905.08737.
+
+[23] D. Amodei, C. Olah, J. Steinhardt, P. Christiano, J. Schulman, and D. Mané,
+     “Concrete Problems in AI Safety,” arXiv:1606.06565.
+     http://arxiv.org/abs/1606.06565.
+
+[24] C. A. Micchelli, Y. Xu, and H. Zhang, “Universal kernels,” Journal of Machine
+     Learning Research 7 (2006) 2651–2667.
+                              Appendix A
+
+  Regression and Gaussian Processes
+
+What are Gaussian processes? They are a kind of non-parametric regression, as con-
+trasted with parametric regression, a more familiar topic.
+   If we are attempting to work with probability distributions rather than point esti-
+mates then when we perform a simple linear regression to fit a gradient and intercept
+to some data, we will want to also represent our uncertainty over those parameters.
+Bayesian linear regression is the answer - instead of simply fitting the value of gradi-
+ent and intercept that minimise e.g. the square error, we instead have a prior over the
+gradient and intercept, and conditionalise on the likelihood of the data given values of
+the gradient and intercept and end up with a predictive posterior distribution. This has
+the benefit of preserving our uncertainty estimates about the data.
+   If that is parametric Bayesian regression, then what is non-parametric Bayesian
+regression? In order to make the switch, we have to give up the ’hard coded’ aspects of
+Bayesian regression. In parametric Bayesian regression, we have some given data and
+a function with some variable parameters that can be changed to fit the model closer to
+the data.
+   In non-parametric regression, the model is constructed such that there is no fixed
+number of parameters. Instead, we describe how the value of any point on the function
+is correlated with any other point - the ’number of parameters’ is just the number of
+points we are modelling. We can think of the variance from the mean at each point
+as being measured along a separate dimension, and if we do then we can describe the
+correlations between them as a large multivariate Gaussian, so every point gets its own
+parameter.
+   This way of understanding the parameters can be applied to parametric regression
+as well. Suppose in parametric Bayesian regression, we have a Gaussian prior over
+
+
+                                          44
+Appendix A. Regression and Gaussian Processes                                             45
+
+
+the gradient and intercept of a function; our expectation for the gradient is 2 and the
+intercept is 0, with some normally distributed uncertainty over both. We could repre-
+sent that belief as a 2d Gaussian centred on (2,0), and select our values of gradient and
+intercept by sampling from it. If our expectation of the value of the gradient and inter-
+cept depended on each other - if large gradients made large intercepts more likely we
+would represent that with a nonzero covariance between the two values, which would
+look like an elliptical 2d normal distribution.
+   By contrast, in a Gaussian process we do not use fixed parameters and instead
+generate a multivariate Gaussian with as many dimensions as there are points we want
+to predict. That Gaussian will be represented by a multidimensional vector mean and
+an NxN covariance matrix. Then the likelihood of the entire dataset is given by the
+likelihood of a huge multidimensional vector that describes the location of every point
+in the multivariate Gaussian.
+   However, it is not the covariance matrix itself which is the fitted Gaussian process,
+as that would still be parametric (though with a lot of parameters). Rather, it is the
+function that describes how to generate the covariance matrix for any number of data
+points that constitutes a GP - this is the Kernel function. These kernel functions de-
+scribe the covariance between different dimensions of the Gaussian, and so effectively
+encode assumptions about the kind of variation we can expect from the data.
+   For a multivariate Gaussian, the value of the probability distribution at point f given
+the covariance Σ and the mean function µ is
+                                       1
+                    p(Σ, µ) = |2πΣ|− 2 exp ( − 12 ( f − µ)> Σ−1 ( f − µ))              (A.1)
+
+If the covariance Σ is a GP covariance kernel, then it has dimensions NxN, where N is
+the number of data points. The covariance matrix must be calculated from the kernel
+function between each of the two points, cov[ fi , f j ] = k(x(i) , x( j) ). Once it has been
+                                                             ¯ ¯
+calculated between each possible pair of points, the NXN matrix can be filled out.
+   The covariance matrices in a GP must be positive semi-definite - Hermitian, with
+non-negative eigenvalues. Since the matrices are never complex-valued, the require-
+ment to be hermitian amounts to a requirement to be equal to its transpose, which
+in turn is because the variance between point B and A must be equal to the variance
+between A and B, for consistency.
+   In the CTL, we restrict attention to the Kernels which have obvious intuitive inter-
+pretations, following the example of ABCD - Radial Basis Function / Squared Expo-
+nential (RBF / SE), Periodic (Per) and Linear (Lin) Kernels. Each are appropriate for
+Appendix A. Regression and Gaussian Processes                                           46
+
+
+describing data with their specific characteristics, and each can be composed with the
+other Kernels in ways that we will go on to describe.
+   The squared exponential (RBF) kernel describes functions with a local dependence
+- the values of points are more similar the closer they are to each other, with the ex-
+pected difference described by a gaussian probability function. RBF kernels are there-
+fore fairly neutral in assumptions about the data, and encode only the assumption that
+there are no long-term dependencies (such as linear increase or periodic variation). Its
+predictions tend to revert to the mean as the positive and negative x values go to infin-
+ity, with the length-scale ` describing the width of the RBF ’peaks’ and the scaling of
+the function along the x axis. The lengthscale also limits how far past the edge of the
+data you can extrapolate.
+
+                                                  (x − x0 )2
+                                                            
+                                      0       2
+                            kSE (x, x ) = σ exp −                                    (A.2)
+                                                     2`2
+
+   The RBF kernel has a unique property in that it is Universal - it can represent an
+arbitrary function of any complexity if it has a lengthscale fitted to be short enough[24].
+This is both a strength but also a potential weakness - RBF kernels can fit an incredibly
+small lengthscale and overfit.
+   The periodic kernel describes regularly repeating functions, and as well as a length-
+scale it also has a period p that describes the interval between the peaks of the repeating
+function.
+
+                                            2 sin2 (π|x − x0 |/p)
+                                                                 
+                                 0        2
+                     kPer (x, x ) = σ exp −                                          (A.3)
+                                                     `2
+
+
+   Finally, the linear kernel effectively describes variation in the same way as Bayesian
+linear regression, with a gradient and intercept as hyperparameters.
+
+
+                            kLin (x, x0 ) = σ2b + σ2v (x − c)(x0 − c)                (A.4)
+
+   All of these kernels also have a scale variance which determines their mean devia-
+tion along the y axis, σ2 These kernel hyper-parameters have to be specified in advance,
+but like all other parameters that affect a loss function when they are perturbed, they
+can be fitted by gradient descent on the likelihood of the function values, p(Σ, µ).
+                               Appendix B
+
+                            The Optimiser
+
+The ’engine’ used by both the baseline model and the CTL is the Gaussian process
+optimiser, which fits the GP hyperparameters to the data, usually via some version of
+gradient descent. This design decision is the most significant one in the implementation
+of the methods - the other parts, such as greedy search and metropolis-hastings, will
+not affect the quality of the results as long as they are implemented correctly.
+   Having made the choice to use python code, the available options were MATLAB’s
+GPML, the same optimiser used by ABCD(2013), the initial ABCD implementation,
+GPy or the newer GPYtorch and GPflow. Having decided to implement the algorithm
+in python to help future-proof and improve the running speed of the code on cloud
+computing servers, the options narrowed to GPYtorch/GPFlow or GPy. GPYtorch
+bases its optimiser on the popular and efficient Pytorch, and it included support for the
+kernel interpolation and approximation methods, which along with its use of the fast
+Pytorch gradient descent optimiser enabled it to handle datasets of N greater than 2000
+in reasonable time [10]. This scalability and speed advantage initially seemed attrac-
+tive, and an implementation of ABCD based around GPytorch was created (CTL01 on
+the repo).
+   However, it had significant problems - the optimiser, while fast, was not suited to
+compositional kernels of the sort produced by autostat. Experiment showed that, since
+GPYtorch does not yet have a built in facility for random restarts, it was unable to
+locate a good optimum for complex kernels. While not usually a major problem, when
+dealing with a greedy search through compositional kernels most of the kernels under
+consideration are highly complex, so it becomes a critical issue.
+   By contrast, GPy uses its own, slower (and not GPU-compatible) optimiser custom-
+designed for fitting GP kernels, with an adjustable number of random restarts. This
+
+
+                                           47
+Appendix B. The Optimiser                                                               48
+
+
+optimiser is based around the conjugate gradient method, which is used for optimising
+matrices and specifically designed for GP covariance matrices.
+   If the data is likely to present difficult optimisation problems, the number of restarts
+can be increased. For this reason, GPy turned out to be superior - it was able to suc-
+cessfully fit especially short-period variations that GPYtorch missed, as demonstrated
+in early experiments.
+
